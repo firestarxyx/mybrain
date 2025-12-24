@@ -278,16 +278,17 @@ def process_new_messages(new_msgs):
         """, (chat_id, msg["rowid"]))
         last_msg = pg_cur.fetchone()
 
-        pg_cur.execute("""
-            SELECT end_ts
-            FROM conversations
-            WHERE conversation_id = %s;
-        """, (last_msg["conversation_id"],))
-        prev_convo = pg_cur.fetchone()
-        if prev_convo:
-            prev_convo_end = prev_convo["end_ts"]
-            if prev_convo_end is not None:
-                continue
+        if last_msg:
+            pg_cur.execute("""
+                SELECT end_ts
+                FROM conversations
+                WHERE conversation_id = %s;
+            """, (last_msg["conversation_id"],))
+            prev_convo = pg_cur.fetchone()
+            if prev_convo:
+                prev_convo_end = prev_convo["end_ts"]
+                if prev_convo_end is not None:
+                    continue
         
 
         if not last_msg:
