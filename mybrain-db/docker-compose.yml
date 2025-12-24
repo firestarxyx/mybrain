@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: mybrain_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mybrain
+      POSTGRES_PASSWORD: mybrain
+      POSTGRES_DB: mybrain
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  adminer:
+    image: adminer
+    container_name: mybrain_adminer
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    depends_on:
+      - postgres
+
+  postgresml:
+    image: ghcr.io/postgresml/postgresml:2.9.3
+    container_name: mybrain_pgml
+    restart: unless-stopped
+    ports:
+      - "8081:8000"
+    environment:
+      POSTGRES_USER: mybrain
+      POSTGRES_PASSWORD: mybrain
+      POSTGRES_DB: mybrain
+      POSTGRES_HOST: postgres   # ✅ REQUIRED AND CORRECT
+    depends_on:
+      - postgres
+
+volumes:
+  pgdata: {}

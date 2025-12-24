@@ -1,0 +1,26 @@
+# ========================================
+# Python artifacts
+# ========================================
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# ========================================
+# Local debug / generated files
+# ========================================
+slice_debug.txt
+
+# ========================================
+# One-off / local maintenance scripts
+# (kept out of version control)
+# ========================================
+cleanup_slices_schema.py
+clear_null_slices.py
+
+# ========================================
+# OS / editor noise
+# ========================================
+.DS_Store
+.vscode/
+.idea/

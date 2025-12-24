@@ -1,0 +1,497 @@
+import time
+from datetime import datetime, timedelta
+from typing import List, Dict, Optional
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from openai import OpenAI
+from handle_to_contact import lookup_contact_name
+from datetime import timezone
+from db import get_pg_connection
+
+PG_CONN = get_pg_connection()
+pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
+
+openai_client = OpenAI()
+
+
+# ============================================================
+#  SLICE CONFIGURATION
+# ============================================================
+
+SLICE_CONFIG = {
+    "day": {
+        "length": timedelta(days=1),
+        "offsets": [
+            timedelta(hours=0),    # canonical
+            timedelta(hours=8),
+            timedelta(hours=16)
+        ]
+    },
+    "week": {
+        "length": timedelta(days=7),
+        "offsets": [
+            timedelta(days=0),     # canonical
+            timedelta(days=2),
+            timedelta(days=5)
+        ]
+    },
+    "month": {
+        "length": "month",        # handled specially
+        "offsets": [
+            timedelta(weeks=0),   # canonical
+            timedelta(weeks=1),
+            timedelta(weeks=2),
+            timedelta(weeks=3)
+        ]
+    }
+}
+
+
+# ============================================================
+#  UTILITIES
+# ============================================================
+
+def month_add(dt: datetime, offset_months: int) -> datetime:
+    """Add months safely."""
+    month = dt.month - 1 + offset_months
+    year = dt.year + month // 12
+    month = month % 12 + 1
+    day = min(dt.day, 28)   # guarantee existence
+    return dt.replace(year=year, month=month, day=day)
+
+
+def month_slice_end(start: datetime) -> datetime:
+    """Compute end of a month slice starting at `start`."""
+    next_month = month_add(start, 1)
+    return next_month
+
+
+def now():
+    return datetime.now().astimezone()
+
+
+# ============================================================
+#  SLICE CREATION
+# ============================================================
+
+def get_last_closed_conversation_end():
+    pg_cur.execute("""
+        SELECT MAX(end_ts) AS last_end
+        FROM conversations
+        WHERE end_ts IS NOT NULL;
+    """)
+    row = pg_cur.fetchone()
+    return row["last_end"]
+
+
+def day_anchor_from(ts: datetime) -> datetime:
+    ts_utc = ts.astimezone(timezone.utc)
+    return ts_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+
+def week_anchor_from(ts: datetime) -> datetime:
+    ts_utc = ts.astimezone(timezone.utc)
+    monday = ts_utc - timedelta(days=ts_utc.weekday())
+    return monday.replace(hour=0, minute=0, second=0, microsecond=0)
+
+def month_anchor_from(ts: datetime) -> datetime:
+    ts_utc = ts.astimezone(timezone.utc)
+    return ts_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+def ensure_slices_up_to_last_convo():
+    last_convo_end = get_last_closed_conversation_end()
+    if not last_convo_end:
+        return
+
+    current_time = last_convo_end
+
+    for slice_type, cfg in SLICE_CONFIG.items():
+        offsets = cfg["offsets"]
+
+        for offset in offsets:
+            # Compute earliest possible aligned slice start
+            pg_cur.execute("SELECT MIN(timestamp) AS ts FROM messages;")
+            row = pg_cur.fetchone()
+            if not row or not row["ts"]:
+                return  # no slices can be created if no messages yet
+
+            first_ts = row["ts"]
+
+            # 2. Build anchors for each slice type
+            if slice_type == "day":
+                anchor = day_anchor_from(first_ts)
+            elif slice_type == "week":
+                anchor = week_anchor_from(first_ts)
+            else:  # month
+                anchor = month_anchor_from(first_ts)
+
+            start = anchor + offset
+            while start <= current_time:
+                end = compute_slice_end(slice_type, start)
+
+                # Insert if not exists
+                pg_cur.execute("""
+                    SELECT slice_id FROM slices
+                    WHERE slice_type = %s AND start_ts = %s AND end_ts = %s;
+                """, (slice_type, start, end))
+
+                if not pg_cur.fetchone():
+                    pg_cur.execute("""
+                        INSERT INTO slices (slice_type, start_ts, end_ts, canonical)
+                        VALUES (%s, %s, %s, %s);
+                    """, (
+                        slice_type,
+                        start,
+                        end,
+                        offset == timedelta(0)  # canonical only if offset=0
+                    ))
+                    PG_CONN.commit()
+
+                # move one full slice forward
+                start = increment_slice_start(slice_type, start)
+
+
+def compute_slice_end(slice_type: str, start: datetime) -> datetime:
+    if SLICE_CONFIG[slice_type]["length"] == "month":
+        return month_slice_end(start)
+    else:
+        return start + SLICE_CONFIG[slice_type]["length"]
+
+
+def increment_slice_start(slice_type: str, start: datetime) -> datetime:
+    """Move start forward by exactly one full slice length."""
+    if SLICE_CONFIG[slice_type]["length"] == "month":
+        return month_add(start, 1)
+    else:
+        return start + SLICE_CONFIG[slice_type]["length"]
+
+
+# ============================================================
+#  SLICE COMPLETION CHECKER
+# ============================================================
+
+def get_unfinished_slices() -> List[dict]:
+    """Return slices whose end_ts < now and summary_text IS NULL."""
+    pg_cur.execute("""
+        SELECT *
+        FROM slices
+        WHERE end_ts <= NOW()
+          AND summary_text IS NULL
+        ORDER BY start_ts ASC;
+    """)
+    return list(pg_cur.fetchall())
+
+
+def check_slice_ends():
+    """Find slices that ended and finalize them in correct order."""
+    slices = get_unfinished_slices()
+
+    if not slices:
+        return
+
+    # Process in type order: day → week → month
+    order = {"day": 1, "week": 2, "month": 3}
+    slices.sort(key=lambda s: (order[s["slice_type"]], s["start_ts"]))
+
+    for slice_row in slices:
+        finalize_slice(slice_row)
+
+
+# ============================================================
+#  LOWER-SUMMARY RETRIEVAL (UNIFIED FUNCTION)
+# ============================================================
+
+def get_lower_summaries(slice_row: dict) -> List[str]:
+    """Get summaries from the lower layer (day→convo, week→day, month→week)."""
+
+    type_ = slice_row["slice_type"]
+    start = slice_row["start_ts"]
+    end = slice_row["end_ts"]
+
+    if type_ == "day":
+        # Pull conversation summaries
+        pg_cur.execute("""
+            SELECT summary_text
+            FROM conversations
+            WHERE summary_text IS NOT NULL
+              AND start_ts >= %s
+              AND end_ts <= %s
+            ORDER BY start_ts ASC;
+        """, (start, end))
+
+    else:
+        # week ← day   OR   month ← week
+        lower_type = "day" if type_ == "week" else "week"
+        pg_cur.execute("""
+            SELECT summary_text
+            FROM slices
+            WHERE slice_type = %s
+              AND canonical = TRUE
+              AND summary_text IS NOT NULL
+              AND start_ts >= %s
+              AND end_ts <= %s
+            ORDER BY start_ts ASC;
+        """, (lower_type, start, end))
+
+    rows = pg_cur.fetchall()
+    return [r["summary_text"] for r in rows if r["summary_text"]]
+
+
+# ============================================================
+#  USER-LEVEL SUMMARIES
+# ============================================================
+
+def get_user_summaries(slice_row: dict) -> Dict[str, List[str]]:
+    """
+    Unified and hierarchical:
+    - day slices pull user summaries from conversations/messages
+    - week slices aggregate from canonical day slices
+    - month slices aggregate from canonical week slices
+    """
+
+    type_ = slice_row["slice_type"]
+    start, end = slice_row["start_ts"], slice_row["end_ts"]
+
+    # -------------------------
+    # DAY LEVEL — base layer
+    # -------------------------
+    if type_ == "day":
+        pg_cur.execute("""
+            SELECT m.sender_id, c.summary_text
+            FROM conversations c
+            JOIN messages m ON m.conversation_id = c.conversation_id
+            WHERE c.summary_text IS NOT NULL
+              AND c.start_ts >= %s 
+              AND c.end_ts <= %s
+            ORDER BY m.timestamp ASC;
+        """, (start, end))
+
+        rows = pg_cur.fetchall()
+        user_map: Dict[str, List[str]] = {}
+
+        for r in rows:
+            if not r["summary_text"]:
+                continue
+            uid = str(r["sender_id"])
+            user_map.setdefault(uid, []).append(r["summary_text"])
+
+        return user_map
+
+    # -------------------------
+    # WEEK or MONTH — aggregate from lower slices
+    # -------------------------
+    lower_type = "day" if type_ == "week" else "week"
+
+    pg_cur.execute("""
+            SELECT slice_id
+            FROM slices
+            WHERE slice_type = %s
+            AND canonical = TRUE
+            AND start_ts >= %s
+            AND end_ts <= %s
+            ORDER BY start_ts ASC;
+        """, (lower_type, start, end))
+
+    lower_slice_ids = [row["slice_id"] for row in pg_cur.fetchall()]
+
+    if not lower_slice_ids:
+        return {}
+
+    # 2. Fetch per-user summaries for these slices from slice_user_embeddings
+    pg_cur.execute("""
+        SELECT slice_id, user_id, summary_text
+        FROM slice_user_embeddings
+        WHERE slice_id = ANY(%s)
+        ORDER BY slice_id ASC, created_at ASC;
+    """, (lower_slice_ids,))
+
+    rows = pg_cur.fetchall()
+
+    user_map: Dict[int, List[str]] = {}
+
+    for r in rows:
+        if not r["summary_text"]:
+            continue
+
+        uid = r["user_id"]
+        user_map.setdefault(uid, []).append(r["summary_text"])
+
+    return user_map
+
+
+
+# ============================================================
+#  OPENAI SUMMARIZATION + EMBEDDINGS
+# ============================================================
+
+def build_global_summary_prompt(summaries: List[str], slice_type: str) -> str:
+    joined = "\n\n".join(summaries)
+
+    # Vary instruction based on slice type
+    if slice_type == "day":
+        target = "a single day"
+    elif slice_type == "week":
+        target = "an entire week"
+    else:
+        target = "an entire month"
+
+    return (
+        f"You are writing a cross-chat, cross-group summary for {target}.\n"
+        f"This summary spans many both related and unrelated group chats and personal conversations.\n"
+        f"It should read like a narrative overview, not a list.\n\n"
+
+        "Instructions:\n"
+        "- Write in 1–3 flowing paragraphs.\n"
+        "- DO NOT use bullet points.\n"
+        "- Focus on the most important events, decisions, plans, emotional moments, and patterns.\n"
+        "- Abstract away noise and combine related events.\n"
+        "- Preserve meaning while remaining concise. Writing in incomplete sentences, or phrases is okay.\n"
+        "- If some conversations are trivial or repetitive, compress or skip them.\n"
+        "- Aim for a response of roughly 500 tokens to cover the major events across all conversations.\n\n"
+
+        "Here are the source summaries, in chronological order:\n\n"
+        f"{joined}\n\n"
+        "Final Narrative Summary:"
+    )
+
+
+
+def build_user_summary_prompt(user_name: str, summaries: List[str]) -> str:
+    joined = "\n\n".join(summaries)
+    return (
+        f"You are producing a personal summary for the user '{user_name}'.\n\n"
+        "These summaries originate from different slices (day/week/month) but all "
+        "represent conversations that this specific user participated in.\n\n"
+        "TASK:\n"
+        "- Produce a clean, readable aggregation of the user’s personal interactions.\n"
+        "- Focus ONLY on what this user said, received, decided, asked, or planned.\n"
+        "- Maintain strict accuracy and do not infer external context.\n"
+        "- Aim for a response of roughly 500 tokens\n\n"
+        "Here are the relevant summaries in chronological order:\n\n"
+        f"{joined}\n\n"
+        "Final Personal Summary:"
+    )
+
+
+def summarize_text(text: str) -> str:
+    resp = openai_client.responses.create(
+        model="gpt-4.1-mini",
+        input=text,
+        max_output_tokens=500,
+    )
+    return resp.output_text.strip()
+
+
+def embed_text(text: str) -> List[float]:
+    resp = openai_client.embeddings.create(
+        model="text-embedding-3-large",
+        input=text,
+        dimensions=1536
+    )
+    return resp.data[0].embedding
+
+
+# ============================================================
+#  FINALIZING A SLICE
+# ============================================================
+
+def finalize_slice(slice_row: dict):
+    slice_id = slice_row["slice_id"]
+    slice_type = slice_row["slice_type"]
+    start_ts = slice_row["start_ts"]
+    end_ts = slice_row["end_ts"]
+
+    print(f"Finalizing slice {slice_id} ({slice_type})")
+
+    # ----------------------------------------------------
+    # GLOBAL SUMMARY
+    # ----------------------------------------------------
+    lower_summaries = get_lower_summaries(slice_row)
+    if lower_summaries:
+        global_prompt = build_global_summary_prompt(lower_summaries, slice_type)
+        global_summary = summarize_text(global_prompt)
+        global_embedding = embed_text(global_summary)
+    else:
+        global_summary = None
+        global_embedding = None
+
+    # ----------------------------------------------------
+    # PER-USER SUMMARIES
+    # ----------------------------------------------------
+    user_map = get_user_summaries(slice_row)
+    user_summaries = {}
+
+    for user_id, summary_list in user_map.items():
+        username = lookup_contact_name(int(user_id)) or f"User {uid}"
+        user_prompt = build_user_summary_prompt(username, summary_list)
+        user_summary = summarize_text(user_prompt)
+        user_embedding = embed_text(user_summary)
+
+        user_summaries[user_id] = user_summary
+
+        # STORE IN slice_user_embeddings
+        pg_cur.execute("""
+            INSERT INTO slice_user_embeddings (
+                slice_id,
+                user_id,
+                summary_text,
+                summary_embedding
+            )
+            VALUES (%s, %s, %s, %s);
+        """, (
+            slice_id,
+            int(user_id),
+            user_summary,
+            user_embedding
+        ))
+
+    # ----------------------------------------------------
+    # UPDATE slices TABLE
+    # ----------------------------------------------------
+    pg_cur.execute("""
+        UPDATE slices
+        SET summary_text = %s,
+            summary_embedding = %s
+        WHERE slice_id = %s;
+    """, (global_summary, global_embedding, slice_id))
+
+    PG_CONN.commit()
+
+    # ----------------------------------------------------
+    # DEBUGGING DUMP FILE
+    # ----------------------------------------------------
+    dump_path = f"slice_debug.txt"
+    with open(dump_path, "a", encoding="utf-8") as f:
+        f.write("=========== SLICE SUMMARY DEBUG ===========\n")
+        f.write(f"Slice ID: {slice_id}\n")
+        f.write(f"Type: {slice_type}\n")
+        f.write(f"Start: {start_ts.strftime('%m/%d %H:%M')}\n")
+        f.write(f"End:   {end_ts.strftime('%m/%d %H:%M')}\n")
+        f.write("\n----- GLOBAL SUMMARY -----\n")
+        f.write((global_summary or "(none)") + "\n")
+
+        f.write("\n----- PER-USER SUMMARIES -----\n")
+        for uid, text in user_summaries.items():
+            name = lookup_contact_name(int(uid)) or f"User {uid}"
+            f.write(f"\n[{name}]\n{text}\n")
+        f.write("\n\n\n")
+
+    print(f"Slice {slice_id} finalized. Debug written to {dump_path}\n\n")
+
+
+# ============================================================
+#  MAIN LOOP
+# ============================================================
+
+def update_slices_once():
+    ensure_slices_up_to_last_convo()
+    check_slice_ends()
+
+def update_slices_loop():
+    while True:
+        ensure_slices_up_to_last_convo()
+        check_slice_ends()
+        time.sleep(300)  # run every 5 minutes
+
+
+if __name__ == "__main__":
+    update_slices_loop()
