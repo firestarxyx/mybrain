@@ -46,10 +46,14 @@ def decode_typedstream(blob: bytes) -> str | None:
 
 
 def decode_message(row: sqlite3.Row) -> str | None:
-    """Decode incoming/outgoing based on is_from_me."""
-    if row["is_from_me"] == 0:
-        return row["text"]
-    return decode_typedstream(row["attributedBody"])
+    """Decode all messages by trying attributedBody first, then falling back to text."""
+    # Try to decode from attributedBody if it exists
+    if row["attributedBody"]:
+        decoded = decode_typedstream(row["attributedBody"])
+        if decoded:
+            return decoded
+    # Fall back to text field
+    return row["text"]
 
 
 # ---------------------------------------------------------
