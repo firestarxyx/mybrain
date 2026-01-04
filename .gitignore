@@ -29,6 +29,7 @@ slice_debug.txt
 # ========================================
 cleanup_slices_schema.py
 clear_null_slices.py
+user_profile.json
 
 # ========================================
 # Environment variables

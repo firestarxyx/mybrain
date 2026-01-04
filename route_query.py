@@ -148,7 +148,6 @@ def resolve_slice_from_time(unit: str, offset: int, now_dt: datetime):
 def llm_route_filters(query: str):
     """
     Extracts:
-      - refined query
       - likely time target from the query
       - whether to prefer user summaries
       - which user (if any)
@@ -156,21 +155,35 @@ def llm_route_filters(query: str):
     system_prompt = (
         "You are a classifier that extracts routing metadata for a memory retrieval system.\n"
         "Determine:\n"
-        "1. clean_query (string)\n"
-        "- A normalized version of the query suitable for semantic search and embedding.\n"
-        "- Remove politeness, filler, and meta phrases (e.g. 'can you remind me', "
-        "'I was wondering').\n"
-        "- Preserve the original meaning and intent.\n"
-        "- Do NOT paraphrase or infer new meaning.\n\n"
-        "Example:\n"
-        "  Input:  'Can you remind me what I said to John about moving?'\n"
-        "  Output: 'what I said to John about moving'\n\n"
+        "1. A `time_hint`.\n"
+        "   `time_hint` must refer to WHEN the relevant information would appear in stored messages (iMessage logs),\n"
+        "   i.e., the time of the conversation/interaction/decision being discussed.\n"
+        "   \n"
+        "   CRITICAL RULE:\n"
+        "   - Only return a time_hint if the query is explicitly asking about a past conversation, message, decision, or interaction\n"
+        "     that occurred in messages.\n"
+        "   - If the query is asking about a real-world event/fact (travel, attendance, who went with me, what happened) and only\n"
+        "     provides the time of the event (not the time we talked about it), return 'unknown' even if the event time is in the past.\n"
+        "   \n"
+        "   Therefore, do NOT use event-time phrases ('last Sunday', 'in January', etc.) as time_hint unless the question is\n"
+        "   clearly about messages from that time (e.g., 'what did we talk about last Sunday').\n"
+        "\n"
+        "   Examples (time_hint):\n"
+        "   - 'who did I talk to last Thursday about X' -> 'last Thursday'\n"
+        "   - 'what did we decide yesterday' -> 'yesterday'\n"
+        "   - 'what plans did we make last week' -> 'last week'\n"
+        "   - 'what did we talk about last Sunday' -> 'last Sunday'\n"
+        "   - 'where am I going next Sunday' -> 'unknown' (future)\n"
+        "   - 'what did John say about going next Sunday' -> 'unknown' unless the query specifies WHEN John said it\n"
+        "\n"
+        "   If unclear or not a message-time hint, return 'unknown'.\n"
+
         "2. A `user_focus`: true/false (keep lowercase).\n"
         "   true if the answer to the query would be found in interactions with a specific person.\n"
         "\n"
         "3. A `target_user`: the person's name if applicable, otherwise null.\n"
         "Return STRICT JSON ONLY in the format:\n"
-        "{\"clean_query\":\"...\",\"user_focus\":true,\"target_user\":null}\n"
+        "{\"time_hint\":\"...\",\"user_focus\":true,\"target_user\":null}\n"
         "Rules for JSON:\n"
         "- Use double quotes for strings\n"
         "- Use true/false (lowercase)\n"
@@ -372,7 +385,7 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
     user_embs = fetch_user_embeddings_for_slice(slice_id, target_id)
 
     if not user_embs:
-        # print("hello")
+        print("hello")
         return None
 
     best_score = None
@@ -390,6 +403,8 @@ def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3
     Score all items and return the top `beam_width` as a list of (score, item),
     sorted by score desc.
     """
+    
+    #print(len(items))
     scored = []
     for it in items:
         s = score_item(it, query_vec, user_focus=user_focus, target_id=target_id)
@@ -398,6 +413,7 @@ def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3
             scored.append((s, it))
 
     scored.sort(key=lambda x: x[0], reverse=True)
+    #print(len(scored))
     return scored[:beam_width]
 
 
@@ -466,6 +482,8 @@ def fetch_slices(
     - time hint (hard filter)
     """
 
+    #print(f"[DEBUG] fetch_slices | slice_type={slice_type}, include_unparented={include_unparented}")
+
     # ---- Time hint override ----
     if time_hint_slice_data and time_hint_slice_data["slice_type"] == slice_type:
         return fetch_slice_by_exact_window(
@@ -526,7 +544,7 @@ def run_beam_level(
     )
 
 
-def route_query(query: str, top_k, beam_width, time_hint=""):
+def route_query(query: str, top_k, beam_width):
     """
     Full pipeline:
         embed → LLM filters → hierarchical beam search → top-k conversations
@@ -541,24 +559,25 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
     """
 
     # -----------------------
-    # Step 1+2: LLM-derived filters, Embedding
+    # Step 1: Embedding
+    # -----------------------
+    query_vec = embed_query(query)
+
+    # -----------------------
+    # Step 2: LLM-derived filters
     # -----------------------
     filt = llm_route_filters(query)
-    query = filt["clean_query"]
-    print("Cleaned query: ", query)
+    time_hint = filt["time_hint"]
     user_focus = filt["user_focus"]
     target_user = filt["target_user"]
 
     target_id = contact_to_id(target_user) if target_user else None
 
-    query_vec = embed_query(query)
-
-
     # -----------------------
     # Step 3: Resolve time hint (if any)
     # -----------------------
     time_hint_slice_data = None
-    if time_hint != "":
+    if time_hint != "unknown":
         now = datetime.now().astimezone()
         time_info = llm_time_resolver(time_hint, now)
         time_hint_slice_data = resolve_slice_from_time(
@@ -599,14 +618,14 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         beams[level] = beam
         parent_beam = beam
 
-        if not beam:
-            break
+        #if not beam:
+            #break
 
     # print(beams)
 
     day_beam = beams["day"]
     if not day_beam:
-        return "No matching day."
+        raise ValueError("No matching day.")
 
     # -----------------------
     # Step 5: Conversation ranking (top-k)
@@ -616,7 +635,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         conv_candidates.extend(fetch_conversations_for_day(day))
 
     if not conv_candidates:
-        return "No conversations in matching days."
+        raise ValueError("No conversations in matching days.")
 
     scored_convos = []
     for c in conv_candidates:
@@ -626,7 +645,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
             scored_convos.append((s, c))
 
     if not scored_convos:
-        return "No matching conversations."
+        raise ValueError("No matching conversations.")
 
     scored_convos.sort(key=lambda x: x[0], reverse=True)
 
@@ -667,20 +686,23 @@ def answer_query(query: str, top_k: int = 5, beam_width: int = 3):
     and then asks an LLM to answer the query based on those conversations.
     """
 
-    time_hint = input("\nDo you have a time window as to when to search for this in your messages? Press enter to skip.\n")
-
     # 1. Run the hierarchical beam-search router
-    routing = route_query(
-        query=query,
-        top_k=top_k,
-        beam_width=beam_width,
-        time_hint=time_hint
-    )
+    try:
+        routing = route_query(
+            query=query,
+            top_k=top_k,
+            beam_width=beam_width
+        )
+    except ValueError as e:
+        # Handle cases where no relevant conversations were found
+        error_msg = str(e)
+        return f"I couldn't find any relevant conversations. {error_msg} Please try rephrasing your query or asking about a different time period. Note that you may need to wait until the slice for that day has been created."
+    
     # print(routing)
     top_convos = routing.get("top_k_conversations", [])
 
     if not top_convos:
-        return "I couldn't find any relevant conversations."
+        return "I couldn't find any relevant conversations. Please try rephrasing your query or asking about a different time period. Note that you may need to wait until the slice for that day has been created."
 
     # 2. Build a context string for the LLM
     # Each conversation becomes a numbered block
