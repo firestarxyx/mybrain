@@ -5,6 +5,18 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+*.py[cod]
+*$py.class
+*.so
+
+# ========================================
+# Virtual environments
+# ========================================
+brain/
+venv/
+env/
+ENV/
+.venv/
 
 # ========================================
 # Local debug / generated files
@@ -19,8 +31,25 @@ cleanup_slices_schema.py
 clear_null_slices.py
 
 # ========================================
+# Environment variables
+# ========================================
+.env
+.env.local
+.env.*.local
+
+# ========================================
+# Database files
+# ========================================
+*.db
+*.sqlite
+*.sqlite3
+
+# ========================================
 # OS / editor noise
 # ========================================
 .DS_Store
 .vscode/
 .idea/
+*.swp
+*.swo
+*~
