@@ -74,15 +74,21 @@ def setup_database():
                 start_ts TIMESTAMP WITH TIME ZONE NOT NULL,
                 end_ts TIMESTAMP WITH TIME ZONE NOT NULL,
                 canonical BOOLEAN NOT NULL DEFAULT FALSE,
+                parent_slice_id BIGINT,
                 summary_text TEXT,
                 summary_embedding vector(1536),
-                UNIQUE(slice_type, start_ts, end_ts)
+                UNIQUE(slice_type, start_ts, end_ts),
+                CONSTRAINT fk_parent_slice 
+                    FOREIGN KEY (parent_slice_id) 
+                    REFERENCES slices(slice_id) 
+                    ON DELETE SET NULL
             );
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_slices_type ON slices(slice_type);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_slices_start_ts ON slices(start_ts);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_slices_end_ts ON slices(end_ts);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_slices_canonical ON slices(canonical);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_slices_parent_slice_id ON slices(parent_slice_id);")
         
         print("👤 Creating slice_user_embeddings table...")
         cur.execute("""
