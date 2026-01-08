@@ -473,7 +473,7 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
     # Conversations: no slice_id → always use summary_embedding
     # print("XX")
     # print(type(it))
-    if "slice_id" not in it:
+    if user_focus is None or "slice_id" not in it:
         # print(it["conversation_id"])
         emb = it.get("summary_embedding")
         if emb is None:
@@ -483,6 +483,7 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
         return cosine(query_vec, emb)
 
     # Slices with user_focus=True → use user embeddings
+    # print("Running")
     slice_id = it["slice_id"]
     user_embs = fetch_user_embeddings_for_slice(slice_id, target_id)
 
@@ -753,6 +754,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         parent_beam = beam
 
         if not beam:
+            print("fr")
             break
 
     # print(beams)
