@@ -1,6 +1,6 @@
 {
-    "full_name": "Aniketh Malyala",
-    "preferred_name": "Aniketh",
+    "full_name": "Your Name",
+    "preferred_name": "",
     "postgres": {
         "host": "localhost",
         "port": 5432,
@@ -9,4 +9,3 @@
         "password": "mybrain"
       }
 }
-  

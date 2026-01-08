@@ -26,6 +26,9 @@ def main():
     print("🗑️  Clearing conversations table...")
     cur.execute("DELETE FROM conversations;")
 
+    print("🗑️  Clearing contact_ids table...")
+    cur.execute("DELETE FROM contact_ids;")
+
     # 2️⃣ Reset ingestion metadata
     print("🔧 Updating system_metadata rows...")
 

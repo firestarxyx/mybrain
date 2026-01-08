@@ -228,6 +228,7 @@ def llm_route_filters(query: str):
         "Example:\n"
         "  Input:  'Can you remind me what I said to John about moving?'\n"
         "  Output: 'what I said to John about moving'\n\n"
+
         "2. A `user_focus`: true/false (keep lowercase).\n"
         "   true if the answer to the query would be found in interactions with a specific person.\n"
         "\n"
@@ -483,7 +484,6 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
 
     # Slices with user_focus=True → use user embeddings
     slice_id = it["slice_id"]
-    # print(slice_id, target_id)
     user_embs = fetch_user_embeddings_for_slice(slice_id, target_id)
 
     if not user_embs:
@@ -505,6 +505,8 @@ def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3
     Score all items and return the top `beam_width` as a list of (score, item),
     sorted by score desc.
     """
+    
+    #print(len(items))
     scored = []
     # print(len(items))
     for it in items:
@@ -584,7 +586,6 @@ def fetch_slices(
     - parent slices
     - time hint (hard filter)
     """
-    # parent_slices = [s.slice for _, s in parent_beam_nodes] if parent_beam_nodes else None
 
     # ---- Time hint override ----
     if time_hint_slice_data and time_hint_slice_data["slice_type"] == slice_type:
@@ -708,7 +709,6 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
 
     query_vec = embed_query(query)
 
-
     # -----------------------
     # Step 3: Resolve time hint (if any)
     # -----------------------
@@ -753,15 +753,13 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         parent_beam = beam
 
         if not beam:
-            # print("what the ")
             break
 
     # print(beams)
 
     day_beam = beams["day"]
     if not day_beam:
-        # print("Bruh")
-        return "No matching day."
+        raise ValueError("No matching day.")
 
     # -----------------------
     # Step 5: Conversation ranking (top-k)
@@ -773,8 +771,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
             conv_candidates.append(RouteNode(convo, -1, day))
 
     if not conv_candidates:
-        # print("breh")
-        return "No conversations in matching days."
+        raise ValueError("No conversations in matching days.")
 
     scored_convos = []
     for c in conv_candidates:
@@ -785,8 +782,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
             scored_convos.append(c)
 
     if not scored_convos:
-        # print("broh")
-        return "No matching conversations."
+        raise ValueError("No matching conversations.")
 
     scored_convos.sort(key=lambda x: x.score, reverse=True)
 
@@ -805,10 +801,6 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
                 "conversation_text": fetch_conversation_text(conv_id),
             }
         )
-
-
-    # print(extract_slice_paths(top_items))
-
     # -----------------------
     # Final result
     # -----------------------
@@ -819,8 +811,33 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         "beam_width": beam_width,
         "top_k": top_k,
         "top_k_conversations": results,
-        "slice_paths": extract_slice_paths(top_items),
+         "slice_paths": extract_slice_paths(top_items),
+
     }
+
+
+
+def answer_query(query: str, top_k: int = 5, beam_width: int = 3):
+    """
+    Runs the semantic router, retrieves top_k conversations,
+    and then asks an LLM to answer the query based on those conversations.
+    """
+
+    time_hint = input("\nDo you have a time window as to when to search for this in your messages? Press enter to skip.\n")
+    # 1. Run the hierarchical beam-search router
+    try:
+        routing = route_query(
+            query=query,
+            top_k=top_k,
+            beam_width=beam_width,
+            time_hint=time_hint
+        )
+    except ValueError as e:
+        # Handle cases where no relevant conversations were found
+        error_msg = str(e)
+        return f"I couldn't find any relevant conversations. {error_msg} Please try rephrasing your query or asking about a different time period. Note that you may need to wait until the slice for that day has been created."
+    
+    # print(routing)
 
 
 def scope_judge(query, answer):
@@ -849,7 +866,7 @@ def query_with_conversations(query, routing):
     top_convos = routing.get("top_k_conversations", [])
 
     if not top_convos:
-        return "I couldn't find any relevant conversations."
+        return "I couldn't find any relevant conversations. Please try rephrasing your query or asking about a different time period. Note that you may need to wait until the slice for that day has been created."
 
     context_blocks = []
     for i, convo in enumerate(top_convos, start=1):

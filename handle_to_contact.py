@@ -5,6 +5,8 @@ import phonenumbers
 from pathlib import Path
 import difflib
 from user_profile import USER_PROFILE
+from db import get_pg_connection
+from psycopg2.extras import RealDictCursor
 from collections import defaultdict
 
 # === Paths to system databases ===
@@ -13,6 +15,18 @@ CHAT_DB = f"file:{Path.home() / 'Library/Messages/chat.db'}?mode=ro"
 CONTACTS_GLOB = str(
     Path.home() / "Library/Application Support/AddressBook/Sources/*/AddressBook-v22.abcddb"
 )
+
+# === Postgres connection for contact_ids table ===
+_pg_conn = None
+_pg_cur = None
+
+def _get_pg_cursor():
+    """Get or create Postgres cursor for contact_ids operations."""
+    global _pg_conn, _pg_cur
+    if _pg_conn is None or _pg_conn.closed:
+        _pg_conn = get_pg_connection()
+        _pg_cur = _pg_conn.cursor(cursor_factory=RealDictCursor)
+    return _pg_cur
 
 # ========================================
 # Normalization
@@ -134,6 +148,32 @@ def load_handle_table():
     return rows
 
 
+# ========================================
+# Contact ID Mapping (Postgres)
+# ========================================
+
+def get_contact_mappings() -> dict:
+    """Load existing contact name → canonical_handle_id mappings from Postgres."""
+    cur = _get_pg_cursor()
+    cur.execute("SELECT contact_name, canonical_handle_id FROM contact_ids;")
+    rows = cur.fetchall()
+    return {row["contact_name"]: row["canonical_handle_id"] for row in rows}
+
+
+def ensure_contact_mapping(contact_name: str, handle_id: int):
+    """Insert new contact mapping if name doesn't exist (first-wins strategy)."""
+    if not contact_name or contact_name == "Unknown":
+        return
+    
+    cur = _get_pg_cursor()
+    cur.execute("""
+        INSERT INTO contact_ids (contact_name, canonical_handle_id)
+        VALUES (%s, %s)
+        ON CONFLICT (contact_name) DO NOTHING;
+    """, (contact_name, handle_id))
+    _pg_conn.commit()
+
+
 def print_people_and_handles():
     global lookup_cache
     if lookup_cache is None:
@@ -157,10 +197,15 @@ def print_people_and_handles():
 def build_lookup():
     contacts = load_contacts()          # phone/email → name
     handles = load_handle_table()       # ROWID, id (raw strings from chat.db)
+    
+    # Load existing canonical mappings from Postgres
+    contact_mappings = get_contact_mappings()  # name → canonical_handle_id
 
     lookup = {}
     lookup[0] = USER_PROFILE["full_name"]
-
+    
+    # Also track handle_id → canonical_handle_id mapping
+    canonical_lookup = {}  # handle_id → canonical_handle_id
 
     for h in handles:
         hid = h["ROWID"]
@@ -176,8 +221,32 @@ def build_lookup():
         elif norm_email and norm_email in contacts:
             name = contacts[norm_email]
 
-        lookup[hid] = name or "Unknown"
+        contact_name = name or "Unknown"
+        
+        # Determine canonical handle_id for this contact
+        if contact_name != "Unknown":
+            if contact_name in contact_mappings:
+                # Use existing canonical ID
+                canonical_id = contact_mappings[contact_name]
+            else:
+                # First time seeing this contact - use current handle_id as canonical
+                canonical_id = hid
+                ensure_contact_mapping(contact_name, hid)
+                # Update our local cache
+                contact_mappings[contact_name] = canonical_id
+        else:
+            # Unknown contacts keep their own handle_id
+            canonical_id = hid
+        
+        # Map handle_id → contact name (for lookup_contact_name)
+        lookup[hid] = contact_name
+        # Map handle_id → canonical_handle_id
+        canonical_lookup[hid] = canonical_id
 
+    # Store canonical_lookup in module-level cache
+    global canonical_lookup_cache
+    canonical_lookup_cache = canonical_lookup
+    
     return lookup
 
 
@@ -186,6 +255,7 @@ def build_lookup():
 # ========================================
 
 lookup_cache = None
+canonical_lookup_cache = None  # handle_id → canonical_handle_id
 
 def lookup_contact_name(handle_id: int) -> str:
     global lookup_cache
@@ -215,7 +285,52 @@ def contact_to_id(contact_name: str) -> int:
             all_people[i] = " ".join(parts[:1])
         true_contact_dict[all_people[i]] = true_contact_name
     matches = difflib.get_close_matches(contact_name, all_people, n=1)
-    return invert_cache[true_contact_dict[matches[0]]] if matches else None
+    
+    print(matches)
+    if matches:
+        # Get the ground truth full name
+        matched_full_name = true_contact_dict[matches[0]]
+        # Get handle_id for the matched name
+        matched_handle_id = invert_cache[matched_full_name]
+        # Convert to canonical ID
+        return get_canonical_handle_id(matched_handle_id)
+    
+    return None
+
+
+def get_canonical_handle_id(handle_id: int) -> int:
+    """
+    Returns the canonical handle_id for a given handle_id.
+    If handle_id maps to a contact name, return the canonical_id for that name.
+    Otherwise return the handle_id itself.
+    """
+    if handle_id == 0:
+        return 0  # User's own ID
+    
+    # Build lookup if not already done (this also builds canonical_lookup_cache)
+    global lookup_cache, canonical_lookup_cache
+    if lookup_cache is None:
+        lookup_cache = build_lookup()
+    
+    # Use cached canonical lookup if available
+    if canonical_lookup_cache is not None:
+        return canonical_lookup_cache.get(handle_id, handle_id)
+    
+    # Fallback: get contact name, then look up canonical ID from Postgres
+    contact_name = lookup_cache.get(handle_id, "Unknown")
+    if contact_name != "Unknown":
+        cur = _get_pg_cursor()
+        cur.execute("""
+            SELECT canonical_handle_id 
+            FROM contact_ids 
+            WHERE contact_name = %s;
+        """, (contact_name,))
+        row = cur.fetchone()
+        if row:
+            return row["canonical_handle_id"]
+    
+    # If no mapping found, return original handle_id
+    return handle_id
 
 # ========================================
 # CLI
