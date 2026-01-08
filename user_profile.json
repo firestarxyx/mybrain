@@ -1,0 +1,11 @@
+{
+    "full_name": "Your Name",
+    "preferred_name": "",
+    "postgres": {
+        "host": "localhost",
+        "port": 5432,
+        "dbname": "mybrain",
+        "user": "mybrain",
+        "password": "mybrain"
+      }
+}
