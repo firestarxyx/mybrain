@@ -6,10 +6,12 @@ from openai import OpenAI
 from handle_to_contact import lookup_contact_name
 from handle_to_contact import contact_to_id
 import json
-from update_slices import day_anchor_from, week_anchor_from, month_add, month_slice_end, month_anchor_from
+from update_slices import day_anchor_from, week_anchor_from, month_add, month_slice_start, month_anchor_from
 from datetime import timedelta
 from user_profile import USER_PROFILE
 from db import get_pg_connection
+from typing import Optional
+from dataclasses import dataclass
 
 PG_CONN = get_pg_connection()
 pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
@@ -19,6 +21,68 @@ client = OpenAI()
 # ============================================================
 # UTILITIES
 # ============================================================
+
+SCOPE_JUDGE_SYSTEM_PROMPT = """
+You are an evaluation assistant for a memory-based question answering system.
+
+Your task is to decide whether the system should EXPAND CONTEXT
+(e.g. include broader temporal summaries like week or month).
+
+You are given:
+- the user's question
+- the model's answer
+
+You must evaluate ONLY:
+1) inadequacy:
+   - true if the answer is vague, hedged, generic, incomplete,
+     or clearly fails to address the question as asked
+   - false if the answer is specific and directly responsive
+
+2) needs_broader_context:
+   - true if the QUESTION inherently benefits from broader temporal scope,
+     such as:
+       * superlatives (e.g. happiest, most important)
+       * reflection or evaluation over time
+       * trends, patterns, or change
+       * overall or comparative judgments
+   - false if the question can be answered from a narrow set of moments or a specific conversation
+
+3) result:
+   - true if (inadequacy == true OR needs_broader_context == true)
+   - false otherwise
+
+IMPORTANT RULES:
+- Do NOT judge factual correctness.
+- Do NOT assume access to conversations or evidence.
+- Do NOT rewrite or improve the answer.
+- Be conservative: if broader context would meaningfully improve the answer,
+  mark needs_broader_context = true.
+- result should logically be true only if inadequacy OR needs_broader_context is true.
+
+Return STRICT JSON ONLY with this exact format:
+{
+  "result": true or false,
+  "inadequacy": true or false,
+  "needs_broader_context": true or false
+}
+
+Use lowercase true/false.
+Do not include extra keys.
+Do not include explanations.
+"""
+
+
+@dataclass
+class RouteNode:
+    slice: dict
+    score: float
+    parent: Optional["RouteNode"]
+
+# @dataclass
+# class ConvoNode:
+#     conversation: dict
+#     score: float
+#     parent: Optional["RouteNode"]
 
 def to_float_vector(v):
     # Handle pgvector string "(..)" or "[..]"
@@ -113,22 +177,21 @@ def llm_time_resolver(query: str, now_dt: datetime) -> dict:
 
     return data
 
-
 def resolve_slice_from_time(unit: str, offset: int, now_dt: datetime):
     if unit == "none":
         return None
 
     if unit == "day":
-        start = day_anchor_from(now_dt) + timedelta(days=offset)
-        end = start + timedelta(days=1)
+        end = day_anchor_from(now_dt) + timedelta(days=offset)
+        start = end - timedelta(days=1)
 
     elif unit == "week":
-        start = week_anchor_from(now_dt) + timedelta(weeks=offset)
-        end = start + timedelta(weeks=1)
+        end = week_anchor_from(now_dt) + timedelta(weeks=offset)
+        start = end - timedelta(weeks=1)
 
     elif unit == "month":
-        start = month_add(month_anchor_from(now_dt), offset)
-        end = month_slice_end(start)
+        end = month_add(month_anchor_from(now_dt), offset)
+        start = month_slice_start(end)
 
     else:
         return None
@@ -204,6 +267,15 @@ def llm_route_filters(query: str):
 # DATABASE FETCHES
 # ============================================================
 
+def fetch_day_summary(slice_id):
+    pg_cur.execute("""
+        SELECT summary_text, summary_embedding
+        FROM slices
+        WHERE slice_type = 'day'
+          AND summary_embedding IS NOT NULL
+        ORDER BY start_ts ASC;
+    """)
+
 def fetch_completed_months():
     pg_cur.execute("""
         SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding
@@ -217,7 +289,7 @@ def fetch_completed_months():
 
 def fetch_unparented_weeks():
     """
-    Weeks that are not inside a completed month.
+    Weeks that are not inside any completed month.
     These represent currently active / incomplete months.
     """
     pg_cur.execute("""
@@ -225,7 +297,7 @@ def fetch_unparented_weeks():
         FROM slices
         WHERE slice_type = 'week'
           AND summary_embedding IS NOT NULL
-          AND parent_slice_id IS NULL;
+          AND parent_slice_ids = '{}';
     """)
     return list(pg_cur.fetchall())
 
@@ -235,8 +307,8 @@ def fetch_weeks_for_month(month_slice_id):
         SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding
         FROM slices
         WHERE slice_type = 'week'
-          AND parent_slice_id = %s
-          AND summary_embedding IS NOT NULL;
+          AND summary_embedding IS NOT NULL
+          AND %s = ANY(parent_slice_ids);
     """, (month_slice_id,))
     return list(pg_cur.fetchall())
 
@@ -247,7 +319,7 @@ def fetch_unparented_days():
         FROM slices
         WHERE slice_type = 'day'
           AND summary_embedding IS NOT NULL
-          AND parent_slice_id IS NULL;
+          AND parent_slice_ids = '{}';
     """)
     return list(pg_cur.fetchall())
 
@@ -257,25 +329,39 @@ def fetch_days_for_week(week_slice_id):
         SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding
         FROM slices
         WHERE slice_type = 'day'
-          AND parent_slice_id = %s
-          AND summary_embedding IS NOT NULL;
+          AND summary_embedding IS NOT NULL
+          AND %s = ANY(parent_slice_ids);
     """, (week_slice_id,))
     return list(pg_cur.fetchall())
 
 
-def fetch_conversations_for_day(day_slice):
+def fetch_conversations_for_day(day_slice, target_id):
     start_ts = day_slice["start_ts"]
     end_ts = day_slice["end_ts"]
+    
+    if target_id is None:
+        pg_cur.execute("""
+            SELECT conversation_id, summary_embedding
+            FROM conversations
+            WHERE summary_embedding IS NOT NULL
+            AND end_ts IS NOT NULL
+            AND start_ts >= %s
+            AND end_ts <= %s
+            ORDER BY start_ts ASC;
+        """, (start_ts, end_ts))
+    else:
+        pg_cur.execute("""
+            SELECT c.conversation_id, c.summary_embedding
+            FROM conversations c
+            JOIN chats ch ON ch.chat_id = c.chat_id
+            WHERE c.summary_embedding IS NOT NULL
+            AND %s = ANY(ch.participants)
+            AND c.end_ts IS NOT NULL
+            AND c.start_ts >= %s
+            AND c.end_ts <= %s
+            ORDER BY c.start_ts ASC;
+        """, (target_id, start_ts, end_ts))
 
-    pg_cur.execute("""
-        SELECT conversation_id, summary_embedding
-        FROM conversations
-        WHERE summary_embedding IS NOT NULL
-          AND end_ts IS NOT NULL
-          AND start_ts >= %s
-          AND end_ts <= %s
-        ORDER BY start_ts ASC;
-    """, (start_ts, end_ts))
 
     return list(pg_cur.fetchall())
 
@@ -295,6 +381,31 @@ def fetch_conversation_text(convo_id):
         out += f"{speaker}: {r['text']}\n"
 
     return out
+
+def fetch_slice_summary(slice_id: int):
+    pg_cur.execute("""
+        SELECT
+            slice_id,
+            slice_type,
+            summary_text,
+            summary_embedding
+        FROM slices
+        WHERE slice_id = %s
+          AND summary_text IS NOT NULL
+          AND summary_embedding IS NOT NULL;
+    """, (slice_id,))
+
+    row = pg_cur.fetchone()
+    if not row:
+        return None
+
+    return {
+        "slice_id": row["slice_id"],
+        "slice_type": row["slice_type"],
+        "text": row["summary_text"],
+        "summary_embedding": row["summary_embedding"],
+    }
+
 
 def fetch_user_embeddings_for_slice(slice_id, target_id=None):
     """
@@ -359,20 +470,24 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
         float score or None if no usable embedding.
     """
     # Conversations: no slice_id → always use summary_embedding
-    if (not user_focus) or ("slice_id" not in it):
+    # print("XX")
+    # print(type(it))
+    if "slice_id" not in it:
+        # print(it["conversation_id"])
         emb = it.get("summary_embedding")
         if emb is None:
-            print("what the")
+            # print("what the hecko")
             return None
         emb = to_float_vector(emb)
         return cosine(query_vec, emb)
 
     # Slices with user_focus=True → use user embeddings
     slice_id = it["slice_id"]
+    # print(slice_id, target_id)
     user_embs = fetch_user_embeddings_for_slice(slice_id, target_id)
 
     if not user_embs:
-        # print("hello")
+        # print("hey....")
         return None
 
     best_score = None
@@ -391,13 +506,17 @@ def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3
     sorted by score desc.
     """
     scored = []
+    # print(len(items))
     for it in items:
-        s = score_item(it, query_vec, user_focus=user_focus, target_id=target_id)
+        # print(type(it))
+        s = score_item(it.slice, query_vec, user_focus=user_focus, target_id=target_id)
         # print(s)
         if s is not None:
-            scored.append((s, it))
+            it.score = s
+            scored.append(it)
 
-    scored.sort(key=lambda x: x[0], reverse=True)
+    scored.sort(key=lambda x: x.score, reverse=True)
+    # print(len(scored))
     return scored[:beam_width]
 
 
@@ -456,7 +575,7 @@ def fetch_slice_by_exact_window(slice_type, start_ts, end_ts, parent_slices=None
 
 def fetch_slices(
     slice_type,
-    parent_slices=None,
+    parent_beam_nodes=None,
     include_unparented=True,
     time_hint_slice_data=None,
 ):
@@ -465,27 +584,41 @@ def fetch_slices(
     - parent slices
     - time hint (hard filter)
     """
+    # parent_slices = [s.slice for _, s in parent_beam_nodes] if parent_beam_nodes else None
 
     # ---- Time hint override ----
     if time_hint_slice_data and time_hint_slice_data["slice_type"] == slice_type:
-        return fetch_slice_by_exact_window(
+        starting_slice = fetch_slice_by_exact_window(
             slice_type=slice_type,
             start_ts=time_hint_slice_data["start_ts"],
             end_ts=time_hint_slice_data["end_ts"],
-            parent_slices=parent_slices,
+            parent_slices=None,
         )
+        if starting_slice:
+            return [RouteNode(starting_slice[0], -1, None)]
+        else:
+            raise ValueError(f"Time hint provided does not have valid slice")
 
     candidates = []
 
-
     # ---- Parent expansion ----
-    if parent_slices:
-        for s in parent_slices:
-            candidates.extend(fetch_child_slices(slice_type, s["slice_id"]))
+    # print("AAAA")
+    if parent_beam_nodes:
+        # print("should be running")
+        for p in parent_beam_nodes:
+            s = p.slice
+            # print(s["slice_id"])
+            child_slices = fetch_child_slices(slice_type, s["slice_id"])
+            # print(len(child_slices))
+            for c in child_slices:
+                candidates.append(RouteNode(c, -1, p))
 
     # ---- Unparented ----
     if include_unparented:
-        candidates.extend(fetch_unparented_slices(slice_type))
+        # print("hey.. u shouldnt be doing this")
+        unparented_child_slices = fetch_unparented_slices(slice_type)
+        for c in unparented_child_slices:
+            candidates.append(RouteNode(c, -1, None))
 
     return candidates
 
@@ -493,22 +626,19 @@ def fetch_slices(
 def run_beam_level(
     slice_type,
     query_vec,
-    parent_beam,
+    parent_beam_nodes,
     beam_width,
     user_focus,
     target_id,
     time_hint_slice_data=None,
 ):
-    parent_slices = [s for _, s in parent_beam] if parent_beam else None
-
-    include_unparented = not (
-        time_hint_slice_data and
-        time_hint_slice_data["slice_type"] == slice_type
-    )
+    include_unparented = not (time_hint_slice_data)
+    # print(time_hint_slice_data)
+    # print(slice_type)
 
     candidates = fetch_slices(
         slice_type=slice_type,
-        parent_slices=parent_slices,
+        parent_beam_nodes=parent_beam_nodes,
         include_unparented=include_unparented,
         time_hint_slice_data=time_hint_slice_data,
     )
@@ -524,6 +654,31 @@ def run_beam_level(
         target_id=target_id,
         beam_width=beam_width,
     )
+
+def extract_slice_paths(top_convo_nodes):
+    days = set()
+    weeks = set()
+    months = set()
+
+    for node in top_convo_nodes:
+        day = node.parent
+        if day:
+            # print("OOOO")
+            days.add(day.slice["slice_id"])
+            week = day.parent
+            if week:
+                # print("AAAA")
+                weeks.add(week.slice["slice_id"])
+                month = week.parent
+                if month:
+                    # print("EEE")
+                    months.add(month.slice["slice_id"])
+
+    return {
+        "day_ids": list(days),
+        "week_ids": list(weeks),
+        "month_ids": list(months),
+    }
 
 
 def route_query(query: str, top_k, beam_width, time_hint=""):
@@ -577,7 +732,6 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         if time_hint_slice_data
         else "month"
     )
-    # print(start_level)
 
     start_idx = LEVELS.index(start_level)
 
@@ -585,11 +739,10 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
     parent_beam = None
 
     for level in LEVELS[start_idx:]:
-        # print('running')
         beam = run_beam_level(
             slice_type=level,
             query_vec=query_vec,
-            parent_beam=parent_beam,
+            parent_beam_nodes=parent_beam,
             beam_width=beam_width,
             user_focus=user_focus,
             target_id=target_id,
@@ -600,41 +753,50 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         parent_beam = beam
 
         if not beam:
+            # print("what the ")
             break
 
     # print(beams)
 
     day_beam = beams["day"]
     if not day_beam:
+        # print("Bruh")
         return "No matching day."
 
     # -----------------------
     # Step 5: Conversation ranking (top-k)
     # -----------------------
     conv_candidates = []
-    for _, day in day_beam:
-        conv_candidates.extend(fetch_conversations_for_day(day))
+    for day in day_beam:
+        day_convos = fetch_conversations_for_day(day.slice, target_id)
+        for convo in day_convos:
+            conv_candidates.append(RouteNode(convo, -1, day))
 
     if not conv_candidates:
+        # print("breh")
         return "No conversations in matching days."
 
     scored_convos = []
     for c in conv_candidates:
-        s = score_item(c, query_vec, user_focus=False, target_id=None)
+        s = score_item(c.slice, query_vec, user_focus=False, target_id=None)
         # conversations always use summary_embedding
         if s is not None:
-            scored_convos.append((s, c))
+            c.score = s
+            scored_convos.append(c)
 
     if not scored_convos:
+        # print("broh")
         return "No matching conversations."
 
-    scored_convos.sort(key=lambda x: x[0], reverse=True)
+    scored_convos.sort(key=lambda x: x.score, reverse=True)
 
     top_k = max(1, int(top_k))
     top_items = scored_convos[:top_k]
 
     results = []
-    for score, convo in top_items:
+    for convo_node in top_items:
+        convo = convo_node.slice
+        score = convo_node.score
         conv_id = convo["conversation_id"]
         results.append(
             {
@@ -644,6 +806,9 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
             }
         )
 
+
+    # print(extract_slice_paths(top_items))
+
     # -----------------------
     # Final result
     # -----------------------
@@ -651,39 +816,41 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         "time_hint": time_hint,
         "user_focus": user_focus,
         "target_user": target_user,
-        "month_score": beams["month"][0][0] if beams["month"] else None,
-        "week_score": beams["week"][0][0] if beams["week"] else None,
-        "day_score": beams["day"][0][0] if beams["day"] else None,
         "beam_width": beam_width,
         "top_k": top_k,
         "top_k_conversations": results,
+        "slice_paths": extract_slice_paths(top_items),
     }
 
 
-
-def answer_query(query: str, top_k: int = 5, beam_width: int = 3):
-    """
-    Runs the semantic router, retrieves top_k conversations,
-    and then asks an LLM to answer the query based on those conversations.
-    """
-
-    time_hint = input("\nDo you have a time window as to when to search for this in your messages? Press enter to skip.\n")
-
-    # 1. Run the hierarchical beam-search router
-    routing = route_query(
-        query=query,
-        top_k=top_k,
-        beam_width=beam_width,
-        time_hint=time_hint
+def scope_judge(query, answer):
+    resp = client.responses.create(
+        model="gpt-4.1-mini",
+        input=[
+            {"role": "system", "content": SCOPE_JUDGE_SYSTEM_PROMPT},
+            {"role": "user", "content": f"Question:\n{query}\n\nAnswer:\n{answer}"},
+        ],
+        max_output_tokens=80,
     )
-    # print(routing)
+    return json.loads(resp.output_text)
+
+def answer_with_context(query, context_text):
+    completion = client.responses.create(
+        model="gpt-4.1-mini",
+        input=[
+            {"role": "system", "content": context_text},
+            {"role": "user", "content": query},
+        ],
+        max_output_tokens=400
+    )
+    return completion.output_text
+
+def query_with_conversations(query, routing):
     top_convos = routing.get("top_k_conversations", [])
 
     if not top_convos:
         return "I couldn't find any relevant conversations."
 
-    # 2. Build a context string for the LLM
-    # Each conversation becomes a numbered block
     context_blocks = []
     for i, convo in enumerate(top_convos, start=1):
         context_blocks.append(
@@ -694,7 +861,6 @@ def answer_query(query: str, top_k: int = 5, beam_width: int = 3):
     full_name = USER_PROFILE["full_name"]
     name = USER_PROFILE.get("preferred_name", USER_PROFILE["full_name"])
 
-    # 3. Send everything to OpenAI
     system_prompt = (
         "You are an assistant with access to retrieved conversations. "
         "Answer the user's question ONLY using the information in the provided conversations. "
@@ -702,19 +868,132 @@ def answer_query(query: str, top_k: int = 5, beam_width: int = 3):
         "Conversations:\n" + context_text
     )
 
-    # print(context_text)
+    return answer_with_context(query, system_prompt)
 
-    completion = client.responses.create(
-        model="gpt-4.1-mini",
-        input=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": query},
-        ],
-        max_output_tokens=400
+def fetch_and_score_summaries(slice_ids, query_vec, user_focus, target_id):
+    blocks = []
+
+    for sid in slice_ids:
+        summary = fetch_slice_summary(sid)
+
+        if not summary or not summary.get("summary_embedding"):
+            continue
+
+        score = score_item(
+            {
+                "slice_id": sid,
+                "summary_embedding": summary["summary_embedding"]
+            },
+            query_vec,
+            user_focus=user_focus,
+            target_id=target_id
+        )
+
+        if score is None:
+            continue
+
+        blocks.append(
+            {
+                "score": score,
+                "text": summary["text"]
+            }
+        )
+
+    blocks.sort(key=lambda x: x["score"], reverse=True)
+    return blocks
+
+
+def query_with_slice_level(query, routing, level, cumulative):
+    """
+    level: 'day' | 'week' | 'month'
+    cumulative: bool
+    """
+
+    slice_paths = routing["slice_paths"]
+    user_focus = routing["user_focus"]
+    target_user = routing["target_user"]
+    target_id = contact_to_id(target_user) if target_user else None
+
+    query_vec = embed_query(query)
+
+    context_blocks = []
+
+    # Define hierarchy order (broad → narrow)
+    HIERARCHY = ["month", "week", "day"]
+
+    # Start from requested level
+    start_idx = HIERARCHY.index(level)
+
+    # Walk downward only
+    for lvl in HIERARCHY[start_idx:]:
+        slice_ids = slice_paths.get(f"{lvl}_ids", [])
+        if not slice_ids:
+            continue
+
+        blocks = fetch_and_score_summaries(
+            slice_ids=slice_ids,
+            query_vec=query_vec,
+            user_focus=user_focus,
+            target_id=target_id,
+        )
+
+        for b in blocks:
+            context_blocks.append(
+                f"{lvl.upper()} SUMMARY (score={b['score']:.4f}):\n{b['text']}"
+            )
+
+    # print("XXXXXXX")
+    # print(context_blocks)
+
+    # # Add conversations only if cumulative
+    # if cumulative:
+    #     for i, convo in enumerate(routing["top_k_conversations"], 1):
+    #         context_blocks.append(
+    #             f"CONVERSATION {i} (score={convo['score']:.4f}):\n{convo['conversation_text']}"
+    #         )
+
+    # Build system prompt
+    full_name = USER_PROFILE["full_name"]
+    name = USER_PROFILE.get("preferred_name", full_name)
+
+    system_prompt = (
+        "You are an assistant with access to hierarchical memory summaries.\n"
+        "Answer the user's question using ONLY the provided information.\n"
+        f"The person querying is {full_name}, so respond as if you are answering to {name}.\n\n"
+        "Context (from broader to more specific):\n\n"
+        + "\n\n".join(context_blocks)
     )
 
-    # 4. Return the LLM answer
-    return completion.output_text
+    return answer_with_context(query, system_prompt)
+    
+
+def answer_query(query: str, time_hint: str, top_k: int = 5, beam_width: int = 3):
+    """
+    Runs the semantic router, retrieves top_k conversations,
+    and then asks an LLM to answer the query based on those conversations.
+    """
+
+    routing = route_query(
+        query=query,
+        top_k=top_k,
+        beam_width=beam_width,
+        time_hint=time_hint
+    )
+    
+    answer = query_with_conversations(query, routing)
+    LEVELS = ["day", "week", "month"]
+    for level in LEVELS:
+        answer_analysis = scope_judge(query, answer)
+        # print(answer_analysis["result"], answer_analysis["needs_broader_context"], answer_analysis["inadequacy"])
+        if not answer_analysis["result"]:
+            print("Sufficient answer")
+            break
+        
+        print("expanding up to ", level)
+        answer = query_with_slice_level(query, routing, level, False)
+    return answer
+        
+
 
 
 
@@ -724,5 +1003,6 @@ def answer_query(query: str, top_k: int = 5, beam_width: int = 3):
 
 if __name__ == "__main__":
     while True:
-        q = input("\nQuery: ")
-        print(answer_query(q))
+        query = input("\nQuery: ")
+        time_hint = input("\nDo you have a specific time window (e.g. \"last week\", \"2 months ago\") as to when you'd like us to search for this in your messages? Press enter to skip.\n")
+        print(answer_query(query, time_hint))

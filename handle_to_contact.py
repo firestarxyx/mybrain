@@ -5,6 +5,7 @@ import phonenumbers
 from pathlib import Path
 import difflib
 from user_profile import USER_PROFILE
+from collections import defaultdict
 
 # === Paths to system databases ===
 
@@ -133,6 +134,22 @@ def load_handle_table():
     return rows
 
 
+def print_people_and_handles():
+    global lookup_cache
+    if lookup_cache is None:
+        lookup_cache = build_lookup()
+
+    people = defaultdict(list)
+
+    for handle_id, name in lookup_cache.items():
+        people[name].append(handle_id)
+
+    for name in sorted(people.keys()):
+        if len(people[name]) > 1:
+            handles = ", ".join(str(h) for h in sorted(people[name]))
+            print(f"{name}: {handles}")
+
+
 # ========================================
 # Build lookup: handle_id → contact name
 # ========================================
@@ -184,6 +201,7 @@ def contact_to_id(contact_name: str) -> int:
         lookup_cache = build_lookup()
     true_contact_dict = {}
     invert_cache = {}
+    last_name_included = " " in contact_name
     for key, value in lookup_cache.items():
         if value not in invert_cache or key < invert_cache[value]:
             invert_cache[value] = key
@@ -191,7 +209,10 @@ def contact_to_id(contact_name: str) -> int:
     for i in range(len(all_people)):
         true_contact_name = all_people[i]
         parts = all_people[i].split(" ")
-        all_people[i] = " ".join(parts[:2])
+        if last_name_included:
+            all_people[i] = " ".join(parts[:2])
+        else:
+            all_people[i] = " ".join(parts[:1])
         true_contact_dict[all_people[i]] = true_contact_name
     matches = difflib.get_close_matches(contact_name, all_people, n=1)
     return invert_cache[true_contact_dict[matches[0]]] if matches else None
@@ -204,6 +225,7 @@ if __name__ == "__main__":
     print("🔍 Loading contacts + handles...")
     lookup = build_lookup()
     print("✅ Loaded mapping for", len(lookup), "handles")
+    print_people_and_handles()
 
     while True:
         x = input("\nEnter handle_id (or 'q'): ").strip()

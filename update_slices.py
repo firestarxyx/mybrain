@@ -60,6 +60,11 @@ def month_add(dt: datetime, offset_months: int) -> datetime:
     return dt.replace(year=year, month=month, day=day)
 
 
+def month_slice_start(start: datetime) -> datetime:
+    """Compute end of a month slice starting at `start`."""
+    prev_month = month_add(start, -1)
+    return prev_month
+
 def month_slice_end(start: datetime) -> datetime:
     """Compute end of a month slice starting at `start`."""
     next_month = month_add(start, 1)
@@ -83,19 +88,56 @@ def get_last_closed_conversation_end():
     row = pg_cur.fetchone()
     return row["last_end"]
 
+def latest_anchor_before(ts: datetime, base: datetime, offsets: List[timedelta]) -> datetime:
+    """
+    Given a base anchor and a list of offsets,
+    return the latest (base + offset) that is <= ts.
+    """
+    candidates = [base + off for off in offsets if base + off <= ts]
+    return max(candidates) if candidates else base
+
 
 def day_anchor_from(ts: datetime) -> datetime:
     ts_utc = ts.astimezone(timezone.utc)
-    return ts_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    base = ts_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    offsets = [
+        timedelta(hours=0),
+        timedelta(hours=8),
+        timedelta(hours=16),
+    ]
+
+    return latest_anchor_before(ts_utc, base, offsets)
+
 
 def week_anchor_from(ts: datetime) -> datetime:
     ts_utc = ts.astimezone(timezone.utc)
+
     monday = ts_utc - timedelta(days=ts_utc.weekday())
-    return monday.replace(hour=0, minute=0, second=0, microsecond=0)
+    base = monday.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    offsets = [
+        timedelta(days=0),
+        timedelta(days=2),
+        timedelta(days=5),
+    ]
+
+    return latest_anchor_before(ts_utc, base, offsets)
+
 
 def month_anchor_from(ts: datetime) -> datetime:
     ts_utc = ts.astimezone(timezone.utc)
-    return ts_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+    base = ts_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    offsets = [
+        timedelta(weeks=0),
+        timedelta(weeks=1),
+        timedelta(weeks=2),
+        timedelta(weeks=3),
+    ]
+
+    return latest_anchor_before(ts_utc, base, offsets)
+
 
 def ensure_slices_up_to_last_convo():
     last_convo_end = get_last_closed_conversation_end()
@@ -200,12 +242,36 @@ def check_slice_ends():
 #  LOWER-SUMMARY RETRIEVAL (UNIFIED FUNCTION)
 # ============================================================
 
+def get_all_lower_slice_ids(slice_row: dict) -> List[int]:
+    slice_type = slice_row["slice_type"]
+    start, end = slice_row["start_ts"], slice_row["end_ts"]
+
+    if slice_type == "month":
+        lower_type = "week"
+    elif slice_type == "week":
+        lower_type = "day"
+    else:
+        return []  # day has no children
+
+    pg_cur.execute("""
+        SELECT slice_id
+        FROM slices
+        WHERE slice_type = %s
+          AND start_ts >= %s
+          AND end_ts <= %s;
+    """, (lower_type, start, end))
+
+    return [r["slice_id"] for r in pg_cur.fetchall()]
+
+
+
 def get_lower_summaries(slice_row: dict) -> List[str]:
     """Get summaries from the lower layer (day→convo, week→day, month→week)."""
 
     type_ = slice_row["slice_type"]
     start = slice_row["start_ts"]
     end = slice_row["end_ts"]
+    slice_id = slice_row["slice_id"]
 
     if type_ == "day":
         # Pull conversation summaries
@@ -394,6 +460,31 @@ def embed_text(text: str) -> List[float]:
 #  FINALIZING A SLICE
 # ============================================================
 
+def update_slice_hierarchy_from_geometry(slice_row: dict):
+    slice_id = slice_row["slice_id"]
+
+    child_ids = get_all_lower_slice_ids(slice_row)
+    if not child_ids:
+        return
+
+    pg_cur.execute("""
+        UPDATE slices
+        SET child_slice_ids = %s
+        WHERE slice_id = %s;
+    """, (child_ids, slice_id))
+
+    for cid in child_ids:
+        pg_cur.execute("""
+            UPDATE slices
+            SET parent_slice_ids = (
+                SELECT ARRAY(
+                    SELECT DISTINCT UNNEST(parent_slice_ids || %s)
+                )
+            )
+            WHERE slice_id = %s;
+        """, ([slice_id], cid))
+
+
 def finalize_slice(slice_row: dict):
     slice_id = slice_row["slice_id"]
     slice_type = slice_row["slice_type"]
@@ -453,6 +544,8 @@ def finalize_slice(slice_row: dict):
             summary_embedding = %s
         WHERE slice_id = %s;
     """, (global_summary, global_embedding, slice_id))
+
+    update_slice_hierarchy_from_geometry(slice_row)
 
     PG_CONN.commit()
 
