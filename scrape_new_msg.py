@@ -8,6 +8,7 @@ import time
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from db import get_pg_connection
+from handle_to_contact import get_canonical_handle_id
 
 IMSG_CHAT_DB = os.path.expanduser("~/Library/Messages/chat.db")
 APPLE_EPOCH_NS = 0  # Apple epoch is baseline; offsets not needed for gap logic
@@ -126,7 +127,13 @@ def insert_messages(msgs):
         except:
             pass
 
-        sender = m["handle_id"] if not m["is_from_me"] else 0
+        raw_sender = m["handle_id"] if not m["is_from_me"] else 0
+        # Map to canonical handle_id if not from user
+        if raw_sender != 0:
+            sender = get_canonical_handle_id(raw_sender)
+        else:
+            sender = 0
+        
         decoded_msg = decode_message(m)
         # print(sender)
         # print(decoded_msg)

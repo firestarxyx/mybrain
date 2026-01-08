@@ -370,6 +370,7 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
 
     # Slices with user_focus=True → use user embeddings
     slice_id = it["slice_id"]
+    #print("target_id: ", target_id)
     user_embs = fetch_user_embeddings_for_slice(slice_id, target_id)
 
     if not user_embs:
@@ -401,7 +402,6 @@ def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3
             scored.append((s, it))
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    #print(len(scored))
     return scored[:beam_width]
 
 
@@ -648,7 +648,6 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
                 "conversation_text": fetch_conversation_text(conv_id),
             }
         )
-
     # -----------------------
     # Final result
     # -----------------------
