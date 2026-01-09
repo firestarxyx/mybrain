@@ -32,19 +32,19 @@ def _get_pg_cursor():
 # Normalization
 # ========================================
 
+def is_int(s: str) -> bool:
+    try:
+        int(s)
+        return True
+    except ValueError:
+        return False
+
 def normalize_number(number: str):
-    """Convert phone number → E.164 format if valid."""
     if not number:
         return None
-    cleaned = re.sub(r"[^\d+]", "", number)
-    try:
-        parsed = phonenumbers.parse(cleaned, "US")
-        if phonenumbers.is_valid_number(parsed):
-            return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
-    except:
-        pass
+    if len(number) == 12 and number[0] == '+' and is_int(number[1:]):
+        return number
     return None
-
 
 def normalize_email(email: str):
     return email.strip().lower() if email else None
@@ -82,7 +82,8 @@ def load_contacts():
             FROM ZABCDRECORD;
         """).fetchall()
 
-        print(len(people))
+        # print("AAA", len(people))
+        # print(people)
 
         # Build temporary map: id → name string
         id_to_name = {}
@@ -98,6 +99,7 @@ def load_contacts():
             if not name:
                 name = "(No Name)"
             id_to_name[p["Z_PK"]] = name
+            # print(name)
 
         # Phone numbers
         phones = cur.execute("""
@@ -109,7 +111,9 @@ def load_contacts():
         for row in phones:
             owner = row["ZOWNER"]
             name = id_to_name.get(owner)
-            norm = normalize_number(row["ZFULLNUMBER"])
+            norm = row["ZFULLNUMBER"]
+            # print()
+            print(name, row["ZFULLNUMBER"])
             if norm and name:
                 contacts[norm] = name
 
@@ -198,13 +202,15 @@ def print_people_and_handles():
 
 def build_lookup():
     contacts = load_contacts()          # phone/email → name
+    print(contacts)
     handles = load_handle_table()       # ROWID, id (raw strings from chat.db)
-    print("AAAAA")
+    print("AA")
     print(len(contacts))
     print(len(handles))
     
     # Load existing canonical mappings from Postgres
     contact_mappings = get_contact_mappings()  # name → canonical_handle_id
+    # print(contact_mappings)
 
     lookup = {}
     lookup[0] = USER_PROFILE["full_name"]
@@ -225,6 +231,11 @@ def build_lookup():
             name = contacts[norm_num]
         elif norm_email and norm_email in contacts:
             name = contacts[norm_email]
+
+        # print(name)
+        # print(norm_num)
+        # print(norm_email)
+        # print()
 
         contact_name = name or "Unknown"
         
@@ -344,8 +355,9 @@ def get_canonical_handle_id(handle_id: int) -> int:
 if __name__ == "__main__":
     print("🔍 Loading contacts + handles...")
     lookup = build_lookup()
+    print(lookup)
     print("✅ Loaded mapping for", len(lookup), "handles")
-    print_people_and_handles()
+    # print_people_and_handles()
 
     while True:
         x = input("\nEnter handle_id (or 'q'): ").strip()
