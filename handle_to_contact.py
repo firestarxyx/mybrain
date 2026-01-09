@@ -135,7 +135,7 @@ def load_contacts():
             name = id_to_name.get(owner)
             norm = normalize_number(row["ZFULLNUMBER"])
             # print()
-            print(name, norm)
+            # print(name, norm)
             if norm and name:
                 contacts[norm] = name
 

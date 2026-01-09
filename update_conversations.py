@@ -300,6 +300,7 @@ def process_new_messages(new_msgs):
         elif msg_ts - last_msg["timestamp"] > ONE_HOUR:
             print("new convo detected, close prior")
             # time gap -> close prior convo
+            
             finish_convo(last_msg)
 
             convo_id = create_conversation(chat_id, start_time=msg_ts)
@@ -315,11 +316,12 @@ def process_new_messages(new_msgs):
             WHERE message_id = %s
         """, (convo_id, msg["rowid"]))
         # print("updating messages w convo id")
+        update_last_conversation_rowid(msg["rowid"])
 
-    print("done!")
-    PG_CONN.commit()
     if new_msgs:
         update_last_conversation_rowid(new_msgs[-1]["rowid"])
+    print("done!")
+    PG_CONN.commit()
 
 def get_open_conversations():
     pg_cur.execute("""
