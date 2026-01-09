@@ -12,6 +12,7 @@ from user_profile import USER_PROFILE
 from db import get_pg_connection
 from typing import Optional
 from dataclasses import dataclass
+from typing import List
 
 PG_CONN = get_pg_connection()
 pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
@@ -118,6 +119,104 @@ def embed_query(q: str):
 # ============================================================
 
 
+# def llm_time_resolver(query: str, now_dt: datetime) -> dict:
+#     now_context = (
+#         "Current time context:\n"
+#         f"- Timestamp: {now_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+#         f"- Day of week: {now_dt.strftime('%A')}\n"
+#         f"- ISO date: {now_dt.date().isoformat()}\n"
+#         "- Weeks start on Monday.\n"
+#     )
+
+#     system_prompt = (
+#         "You are a temporal reasoning assistant.\n\n"
+#         f"{now_context}\n"
+#         "Given a user query, determine if it refers to a specific time period.\n\n"
+#         "Return STRICT JSON with:\n"
+#         "- unit: one of [day, week, month, none]\n"
+#         "- offset: integer relative to the CURRENT period\n"
+#         "  (0=current, -1=previous, -2=two ago, etc)\n"
+#         "Rules:\n"
+#         "- If no time reference exists, return unit=none.\n"
+#         "- Resolve phrases like 'on Thursday' to the MOST RECENT matching day.\n"
+#         "- Do NOT guess if ambiguous; lower confidence instead.\n"
+#         "- Use lowercase true/false/null only if needed.\n\n"
+#         "Examples:\n"
+#         "- 'yesterday' → {\"unit\":\"day\",\"offset\":-1}\n"
+#         "- 'on Thursday' → resolve relative to now\n"
+#         "- 'earlier this week' → {\"unit\":\"week\",\"offset\":0}\n"
+#         "- 'last month' → {\"unit\":\"month\",\"offset\":-1}\n"
+#         "- 'what have I been doing?' → {\"unit\":\"none\",\"offset\":0}\n"
+#     )
+
+#     resp = client.responses.create(
+#         model="gpt-4.1-mini",
+#         input=[
+#             {"role": "system", "content": system_prompt},
+#             {"role": "user", "content": query},
+#         ],
+#         max_output_tokens=100,
+#     )
+
+#     raw = resp.output_text.strip()
+
+
+#     try:
+#         data = json.loads(raw)
+#     except Exception as e:
+#         print("Time resolver JSON error:", e)
+#         print(raw)
+#         return {"unit": "none", "offset": 0}
+
+#     # Hard safety clamps
+#     if data.get("unit") not in ("day", "week", "month", "none"):
+#         data["unit"] = "none"
+#     if not isinstance(data.get("offset"), int):
+#         data["offset"] = 0
+
+#     print(data)
+
+#     return data
+
+def resolve_slice_from_time(unit: str, offsets: List[int], now_dt: datetime):
+    if unit == "none":
+        return None
+
+    slices = []
+
+    for offset in offsets:
+        if unit == "day":
+            end = day_anchor_from(now_dt) + timedelta(days=offset)
+            start = end - timedelta(days=1)
+
+        elif unit == "week":
+            end = week_anchor_from(now_dt) + timedelta(weeks=offset)
+            start = end - timedelta(weeks=1)
+
+        elif unit == "month":
+            end = month_add(month_anchor_from(now_dt), offset)
+            start = month_slice_start(end)
+
+        else:
+            continue
+
+        slices.append({
+            "start_ts": start,
+            "end_ts": end,
+        })
+
+    if not slices:
+        raise ValueError(f"No slices found for given time")
+
+    slices.sort(key=lambda s: s["end_ts"], reverse=True)
+
+    # print(unit, slices)
+
+    return {
+        "slice_type": unit,
+        "slices": slices
+    }
+
 def llm_time_resolver(query: str, now_dt: datetime) -> dict:
     now_context = (
         "Current time context:\n"
@@ -133,19 +232,23 @@ def llm_time_resolver(query: str, now_dt: datetime) -> dict:
         "Given a user query, determine if it refers to a specific time period.\n\n"
         "Return STRICT JSON with:\n"
         "- unit: one of [day, week, month, none]\n"
-        "- offset: integer relative to the CURRENT period\n"
-        "  (0=current, -1=previous, -2=two ago, etc)\n"
+        "- offsets: an array of integers relative to the CURRENT period\n"
+        "  (0=current, -1=previous, -2=two ago, etc)\n\n"
         "Rules:\n"
-        "- If no time reference exists, return unit=none.\n"
+        "- If no time reference exists, return unit=none and offsets=[0].\n"
+        "- Always return EXACT integers, never ranges or strings.\n"
+        "- For phrases like 'last N days/weeks/months', expand explicitly.\n"
+        "- For example, 'last 3 days' → offsets [-3, -2, -1].\n"
         "- Resolve phrases like 'on Thursday' to the MOST RECENT matching day.\n"
-        "- Do NOT guess if ambiguous; lower confidence instead.\n"
-        "- Use lowercase true/false/null only if needed.\n\n"
+        "- If ambiguous, prefer fewer offsets rather than guessing.\n"
+        "- Output JSON ONLY. No prose, no markdown.\n\n"
         "Examples:\n"
-        "- 'yesterday' → {\"unit\":\"day\",\"offset\":-1}\n"
-        "- 'on Thursday' → resolve relative to now\n"
-        "- 'earlier this week' → {\"unit\":\"week\",\"offset\":0}\n"
-        "- 'last month' → {\"unit\":\"month\",\"offset\":-1}\n"
-        "- 'what have I been doing?' → {\"unit\":\"none\",\"offset\":0}\n"
+        "- 'yesterday' → {\"unit\":\"day\",\"offsets\":[-1]}\n"
+        "- 'last 3 days' → {\"unit\":\"day\",\"offsets\":[-3,-2,-1]}\n"
+        "- 'earlier this week' → {\"unit\":\"week\",\"offsets\":[0]}\n"
+        "- 'last 2 weeks' → {\"unit\":\"week\",\"offsets\":[-2,-1]}\n"
+        "- 'last month' → {\"unit\":\"month\",\"offsets\":[-1]}\n"
+        "- 'what have I been doing?' → {\"unit\":\"none\",\"offsets\":[0]}\n"
     )
 
     resp = client.responses.create(
@@ -154,58 +257,34 @@ def llm_time_resolver(query: str, now_dt: datetime) -> dict:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": query},
         ],
-        max_output_tokens=100,
+        max_output_tokens=120,
     )
 
     raw = resp.output_text.strip()
-
 
     try:
         data = json.loads(raw)
     except Exception as e:
         print("Time resolver JSON error:", e)
         print(raw)
-        return {"unit": "none", "offset": 0}
+        return {"unit": "none", "offsets": [0]}
 
+    # -------------------------
     # Hard safety clamps
+    # -------------------------
     if data.get("unit") not in ("day", "week", "month", "none"):
         data["unit"] = "none"
-    if not isinstance(data.get("offset"), int):
-        data["offset"] = 0
+
+    offsets = data.get("offsets")
+    if not isinstance(offsets, list) or not all(isinstance(o, int) for o in offsets):
+        data["offsets"] = [0]
+
+    # De-duplicate + sort (oldest → newest)
+    data["offsets"] = sorted(set(data["offsets"]))
 
     print(data)
-
     return data
 
-def resolve_slice_from_time(unit: str, offset: int, now_dt: datetime):
-    if unit == "none":
-        return None
-
-    if unit == "day":
-        end = day_anchor_from(now_dt) + timedelta(days=offset)
-        start = end - timedelta(days=1)
-
-    elif unit == "week":
-        end = week_anchor_from(now_dt) + timedelta(weeks=offset)
-        start = end - timedelta(weeks=1)
-
-    elif unit == "month":
-        end = month_add(month_anchor_from(now_dt), offset)
-        start = month_slice_start(end)
-
-    else:
-        return None
-    
-    # start = start.astimezone(timezone.utc)
-    # end = end.astimezone(timezone.utc)
-    
-    print(unit, start, end)
-
-    return {
-        "slice_type": unit,
-        "start_ts": start,
-        "end_ts": end
-    }
 
 
 def llm_route_filters(query: str):
@@ -588,20 +667,21 @@ def fetch_slices(
     - time hint (hard filter)
     """
 
+    candidates = []
     # ---- Time hint override ----
     if time_hint_slice_data and time_hint_slice_data["slice_type"] == slice_type:
-        starting_slice = fetch_slice_by_exact_window(
-            slice_type=slice_type,
-            start_ts=time_hint_slice_data["start_ts"],
-            end_ts=time_hint_slice_data["end_ts"],
-            parent_slices=None,
-        )
-        if starting_slice:
-            return [RouteNode(starting_slice[0], -1, None)]
-        else:
-            raise ValueError(f"Time hint provided does not have valid slice")
-
-    candidates = []
+        for time_slice in time_hint_slice_data["slices"]:
+            starting_slice = fetch_slice_by_exact_window(
+                slice_type=slice_type,
+                start_ts=time_slice["start_ts"],
+                end_ts=time_slice["end_ts"],
+                parent_slices=None,
+            )
+            if starting_slice:
+                candidates.append(RouteNode(starting_slice[0], -1, None))
+            else:
+                raise ValueError(f"Time hint provided does not have valid slice")
+        return candidates
 
     # ---- Parent expansion ----
     # print("AAAA")
@@ -719,7 +799,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         time_info = llm_time_resolver(time_hint, now)
         time_hint_slice_data = resolve_slice_from_time(
             time_info["unit"],
-            time_info["offset"],
+            time_info["offsets"],
             now,
         )
 

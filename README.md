@@ -67,8 +67,8 @@ cp user_profile.example.json user_profile.json
 Edit user_profile.json:
 
 {
-  "full_name": "Your Full Name",
-  "preferred_name": "Your Name",
+  "full_name": "Aniketh Malyala",
+  "preferred_name": "Aniketh",
   "timezone": "America/Los_Angeles",
 
   "postgres": {
