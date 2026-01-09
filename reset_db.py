@@ -3,7 +3,7 @@ from psycopg2.extras import RealDictCursor
 
 # ======================================================
 # EDIT THIS VALUE ONLY
-RESET_ROWID = 168901
+RESET_ROWID = 179000
 # ======================================================
 
 def main():
@@ -28,6 +28,10 @@ def main():
 
     print("🗑️  Clearing contact_ids table...")
     cur.execute("DELETE FROM contact_ids;")
+
+    cur.execute("DELETE FROM slices")
+    cur.execute("DELETE FROM slice_user_embeddings")
+    cur.execute("DELETE FROM chats")
 
     # 2️⃣ Reset ingestion metadata
     print("🔧 Updating system_metadata rows...")

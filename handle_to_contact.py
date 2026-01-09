@@ -82,6 +82,8 @@ def load_contacts():
             FROM ZABCDRECORD;
         """).fetchall()
 
+        print(len(people))
+
         # Build temporary map: id → name string
         id_to_name = {}
         for p in people:
@@ -197,6 +199,9 @@ def print_people_and_handles():
 def build_lookup():
     contacts = load_contacts()          # phone/email → name
     handles = load_handle_table()       # ROWID, id (raw strings from chat.db)
+    print("AAAAA")
+    print(len(contacts))
+    print(len(handles))
     
     # Load existing canonical mappings from Postgres
     contact_mappings = get_contact_mappings()  # name → canonical_handle_id
