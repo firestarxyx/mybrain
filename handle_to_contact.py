@@ -8,6 +8,8 @@ from user_profile import USER_PROFILE
 from db import get_pg_connection
 from psycopg2.extras import RealDictCursor
 from collections import defaultdict
+import re
+import phonenumbers
 
 # === Paths to system databases ===
 
@@ -39,12 +41,32 @@ def is_int(s: str) -> bool:
     except ValueError:
         return False
 
+
 def normalize_number(number: str):
-    if not number:
-        return None
-    if len(number) == 12 and number[0] == '+' and is_int(number[1:]):
-        return number
-    return None
+    """
+    Extracts and normalizes phone numbers from free-form text into E.164 format.
+    Assumes US numbers if no country code is present.
+    """
+    normalized = set()
+
+    candidates = re.findall(r'\+?\d[\d\-\(\)\s]{7,}\d', number)
+
+    for raw in candidates:
+        digits = re.sub(r'[^\d+]', '', raw)
+
+        if digits.startswith('+'):
+            number = digits
+        else:
+            number = "+1" + digits
+
+        digit_count = len(re.sub(r'\D', '', number))
+        if 10 <= digit_count <= 15:
+            normalized.add(number)
+
+    # return as one string
+    return "\n".join(sorted(normalized))
+
+
 
 def normalize_email(email: str):
     return email.strip().lower() if email else None
@@ -111,9 +133,9 @@ def load_contacts():
         for row in phones:
             owner = row["ZOWNER"]
             name = id_to_name.get(owner)
-            norm = row["ZFULLNUMBER"]
+            norm = normalize_number(row["ZFULLNUMBER"])
             # print()
-            print(name, row["ZFULLNUMBER"])
+            print(name, norm)
             if norm and name:
                 contacts[norm] = name
 
@@ -202,11 +224,11 @@ def print_people_and_handles():
 
 def build_lookup():
     contacts = load_contacts()          # phone/email → name
-    print(contacts)
+    # print(contacts)
     handles = load_handle_table()       # ROWID, id (raw strings from chat.db)
-    print("AA")
-    print(len(contacts))
-    print(len(handles))
+    # print("AA")
+    # print(len(contacts))
+    # print(len(handles))
     
     # Load existing canonical mappings from Postgres
     contact_mappings = get_contact_mappings()  # name → canonical_handle_id
@@ -225,6 +247,8 @@ def build_lookup():
         # match either phone or email
         norm_num = normalize_number(raw)
         norm_email = normalize_email(raw)
+        # print(raw)
+        # print(norm_num)
 
         name = None
         if norm_num and norm_num in contacts:
