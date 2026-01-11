@@ -205,6 +205,8 @@ def build_summary_prompt(conversation_text, previous_context=None):
 
         prompt += "\nPrevious conversation messages (for context only):\n"
         prompt += previous_context["enhanced_messages"]
+        # print("Boom")
+        # print()
 
     prompt += "\n\nCurrent conversation:\n"
     prompt += conversation_text
@@ -235,6 +237,11 @@ def embed_summary(summary):
 def finish_convo(last_msg):
     convo_id = last_msg["conversation_id"]
     chat_id = last_msg["chat_id"]
+    # print(convo_id)
+    # print(chat_id)
+    # print(last_msg["message_id"])
+    # print("XXX")
+    # print()
 
     convo_msgs = retrieve_messages_of_convo(convo_id)
     conversation = enhance_conversation(convo_msgs)
@@ -242,6 +249,9 @@ def finish_convo(last_msg):
     print(conversation)
     print()
     prev_context = retrieve_prev_convo_context(chat_id, convo_id)
+    # print("Prev Convo Context:")
+    # print(prev_context)
+    # print()
     prompt = build_summary_prompt(conversation, prev_context)
     summary = summarize_conversation(prompt)
     print("Summary:")
@@ -277,20 +287,7 @@ def process_new_messages(new_msgs):
             LIMIT 1
         """, (chat_id, msg["rowid"]))
         last_msg = pg_cur.fetchone()
-
-        if last_msg:
-            pg_cur.execute("""
-                SELECT end_ts
-                FROM conversations
-                WHERE conversation_id = %s;
-            """, (last_msg["conversation_id"],))
-            prev_convo = pg_cur.fetchone()
-            if prev_convo:
-                prev_convo_end = prev_convo["end_ts"]
-                if prev_convo_end is not None:
-                    continue
         
-
         if not last_msg:
             print("no prior message in chat!")
             # no prior message -> new convo
@@ -317,6 +314,10 @@ def process_new_messages(new_msgs):
         """, (convo_id, msg["rowid"]))
         # print("updating messages w convo id")
         update_last_conversation_rowid(msg["rowid"])
+
+        # if msg["rowid"] == 201484:
+        #     print("RIP")
+        #     time.sleep(60000)
 
     if new_msgs:
         update_last_conversation_rowid(new_msgs[-1]["rowid"])

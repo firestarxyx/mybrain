@@ -273,8 +273,8 @@ def ensure_slices_up_to_last_convo():
 
             start = anchor + offset
             while start <= current_time:
-                if slice_type == "month":
-                    print(start)
+                # if slice_type == "month":
+                #     print(start)
                 end = compute_slice_end(slice_type, start)
 
                 # Insert if not exists
