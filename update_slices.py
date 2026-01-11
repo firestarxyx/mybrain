@@ -7,6 +7,8 @@ from openai import OpenAI
 from handle_to_contact import lookup_contact_name
 from datetime import timezone
 from db import get_pg_connection
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
 
 PG_CONN = get_pg_connection()
 pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
@@ -50,6 +52,109 @@ SLICE_CONFIG = {
 # ============================================================
 #  UTILITIES
 # ============================================================
+
+
+def get_first_ts() -> Optional[datetime]:
+    pg_cur.execute("SELECT MIN(timestamp) AS ts FROM messages;")
+    row = pg_cur.fetchone()
+    return row["ts"] if row and row["ts"] else None
+
+
+def latest_candidate_leq(
+    base: datetime,
+    offsets: List[timedelta],
+    step_fn,
+    now_ts: datetime,
+) -> Optional[datetime]:
+    """
+    Generate all candidates from base + offsets stepped forward,
+    return the latest one <= now_ts.
+    """
+    candidates = []
+
+
+    dt = datetime.fromisoformat("2025-12-22 00:00:00+00:00")
+
+    candidates = []
+    for off in offsets:
+        curr = base + off
+        if curr <= now_ts:
+            candidates.append(curr)
+
+    cnt = 0
+    while cnt == 0:
+        cnt = len(offsets)
+        for ts in candidates[len(candidates) - len(offsets):]:
+            next_cand = step_fn(ts)
+            if next_cand <= now_ts:
+                candidates.append(next_cand)
+                cnt -= 1
+
+    return candidates[-1]
+
+def closest_day(now_ts: datetime) -> Optional[datetime]:
+    first_ts = get_first_ts()
+    if not first_ts:
+        return None
+
+    now_ts = now_ts.astimezone(timezone.utc)
+    first_ts = first_ts.astimezone(timezone.utc)
+
+    offsets = [
+        timedelta(hours=0),
+        timedelta(hours=8),
+        timedelta(hours=16),
+    ]
+
+    return latest_candidate_leq(
+        day_anchor_from(first_ts),
+        offsets,
+        lambda t: t + timedelta(days=1),
+        now_ts,
+    )
+
+def closest_week(now_ts: datetime) -> Optional[datetime]:
+    first_ts = get_first_ts()
+    if not first_ts:
+        return None
+
+    now_ts = now_ts.astimezone(timezone.utc)
+    offsets = [
+        timedelta(days=0),
+        timedelta(days=2),
+        timedelta(days=5),
+    ]
+
+    return latest_candidate_leq(
+        week_anchor_from(first_ts),
+        offsets,
+        lambda t: t + timedelta(days=7),
+        now_ts,
+    )
+
+def closest_month(now_ts: datetime) -> Optional[datetime]:
+    first_ts = get_first_ts()
+    if not first_ts:
+        return None
+
+    now_ts = now_ts.astimezone(timezone.utc)
+    first_ts = first_ts.astimezone(timezone.utc)
+
+
+    offsets = [
+        timedelta(weeks=0),
+        timedelta(weeks=1),
+        timedelta(weeks=2),
+        timedelta(weeks=3),
+    ]
+
+    return latest_candidate_leq(
+        month_anchor_from(first_ts),
+        offsets,
+        lambda t: month_add(t, 1),
+        now_ts,
+    )
+
 
 def month_add(dt: datetime, offset_months: int) -> datetime:
     """Add months safely."""
@@ -168,6 +273,8 @@ def ensure_slices_up_to_last_convo():
 
             start = anchor + offset
             while start <= current_time:
+                if slice_type == "month":
+                    print(start)
                 end = compute_slice_end(slice_type, start)
 
                 # Insert if not exists

@@ -326,7 +326,7 @@ def contact_to_id(contact_name: str) -> int:
         true_contact_dict[all_people[i]] = true_contact_name
     matches = difflib.get_close_matches(contact_name, all_people, n=1)
     
-    print(matches)
+    # print(matches)
     if matches:
         # Get the ground truth full name
         matched_full_name = true_contact_dict[matches[0]]

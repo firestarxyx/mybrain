@@ -6,7 +6,6 @@ from openai import OpenAI
 from handle_to_contact import lookup_contact_name
 from handle_to_contact import contact_to_id
 import json
-from update_slices import day_anchor_from, week_anchor_from, month_add, month_slice_end, month_slice_start, month_anchor_from
 from datetime import timedelta
 from user_profile import USER_PROFILE
 from db import get_pg_connection

@@ -6,13 +6,14 @@ from openai import OpenAI
 from handle_to_contact import lookup_contact_name
 from handle_to_contact import contact_to_id
 import json
-from update_slices import day_anchor_from, week_anchor_from, month_add, month_slice_start, month_anchor_from
+from update_slices import month_add, closest_day, closest_week, closest_month, month_slice_start
 from datetime import timedelta
 from user_profile import USER_PROFILE
 from db import get_pg_connection
 from typing import Optional
 from dataclasses import dataclass
 from typing import List
+
 
 PG_CONN = get_pg_connection()
 pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
@@ -23,47 +24,147 @@ client = OpenAI()
 # UTILITIES
 # ============================================================
 
-SCOPE_JUDGE_SYSTEM_PROMPT = """
+# SCOPE_JUDGE_SYSTEM_PROMPT = """
+# You are an evaluation assistant for a memory-based question answering system.
+
+# Your task is to decide whether the system should EXPAND CONTEXT
+# (e.g. include broader temporal summaries like week or month).
+
+# You are given:
+# - the user's question
+# - the model's answer
+# - the current_context_scope:
+#     one of ["conversation", "day", "week", "month"]
+# - the proposed_context_scope:
+#     one of ["day", "week", "month"]
+
+# The proposed_context_scope is always broader than the current_context_scope
+# (e.g. conversation -> day, day -> week, week -> month).
+
+# You must evaluate ONLY:
+# 1) inadequacy:
+#    - true if the answer is vague, hedged, generic, incomplete,
+#      or clearly fails to address the question as asked
+#    - false if the answer is specific and directly responsive
+#    - judge inadequacy relative to the current_context_scope only
+
+# 2) needs_broader_context:
+#    - true if the QUESTION inherently benefits from a broader temporal scope
+#      than the current_context_scope, and would reasonably be better answered
+#      using the proposed_context_scope
+#    - examples include questions involving:
+#        * superlatives (e.g. happiest, most important)
+#        * reflection or evaluation over time
+#        * trends, patterns, or change
+#        * overall or comparative judgments
+#    - false if the question can be answered from the current_context_scope alone
+
+# 3) result:
+#    - true if (inadequacy == true OR needs_broader_context == true)
+#    - false otherwise
+
+# IMPORTANT RULES:
+# - Do NOT judge factual correctness.
+# - Do NOT assume access to conversations or evidence beyond the scopes given.
+# - Do NOT rewrite or improve the answer.
+# - Be conservative: if the proposed_context_scope would meaningfully improve
+#   the answer quality, mark needs_broader_context = true.
+# - result should logically be true only if inadequacy OR needs_broader_context is true.
+
+# Return STRICT JSON ONLY with this exact format:
+# {
+#   "result": true or false,
+#   "inadequacy": true or false,
+#   "needs_broader_context": true or false
+# }
+
+# Use lowercase true/false.
+# Do not include extra keys.
+# Do not include explanations.
+# """
+
+INADEQUACY_JUDGE_SYSTEM_PROMPT = """
 You are an evaluation assistant for a memory-based question answering system.
 
-Your task is to decide whether the system should EXPAND CONTEXT
-(e.g. include broader temporal summaries like week or month).
+Your task is to decide whether the model's ANSWER is INADEQUATE
+given the user's question and the current context scope.
 
 You are given:
 - the user's question
 - the model's answer
+- the current_context_scope:
+    one of ["conversation", "day", "week", "month"]
 
 You must evaluate ONLY:
+
 1) inadequacy:
    - true if the answer is vague, hedged, generic, incomplete,
-     or clearly fails to address the question as asked
+     evasive, or clearly fails to address the question as asked
    - false if the answer is specific and directly responsive
-
-2) needs_broader_context:
-   - true if the QUESTION inherently benefits from broader temporal scope,
-     such as:
-       * superlatives (e.g. happiest, most important)
-       * reflection or evaluation over time
-       * trends, patterns, or change
-       * overall or comparative judgments
-   - false if the question can be answered from a narrow set of moments or a specific conversation
-
-3) result:
-   - true if (inadequacy == true OR needs_broader_context == true)
-   - false otherwise
+   - judge adequacy ONLY relative to the current_context_scope
+     (do NOT penalize the answer for missing broader context)
 
 IMPORTANT RULES:
 - Do NOT judge factual correctness.
-- Do NOT assume access to conversations or evidence.
-- Do NOT rewrite or improve the answer.
-- Be conservative: if broader context would meaningfully improve the answer,
-  mark needs_broader_context = true.
-- result should logically be true only if inadequacy OR needs_broader_context is true.
+- Do NOT assume access to information beyond the current_context_scope.
+- Do NOT rewrite, improve, or suggest alternatives.
+- Do NOT consider whether broader context *could* help;
+  only judge whether the answer is adequate as-is.
 
 Return STRICT JSON ONLY with this exact format:
 {
-  "result": true or false,
-  "inadequacy": true or false,
+  "inadequacy": true or false
+}
+
+Use lowercase true/false.
+Do not include extra keys.
+Do not include explanations.
+"""
+
+NEEDS_BROADER_CONTEXT_SYSTEM_PROMPT = """
+You are an evaluation assistant for a memory-based question answering system.
+
+Your task is to decide whether answering the user's QUESTION
+would inherently benefit from expanding the available context.
+
+Context expansion may include:
+- broader temporal scope (e.g. conversation → day → week → month)
+- aggregation of more memory beyond the current context slice
+
+You are given:
+- the user's question
+- the current_context_scope:
+    one of ["conversation", "day", "week", "month"]
+- the proposed_context_scope:
+    one of ["day", "week", "month"]
+
+The proposed_context_scope is always broader than the current_context_scope
+(e.g. conversation → day, day → week, week → month).
+
+You must evaluate ONLY:
+
+1) needs_broader_context:
+   - true if the QUESTION would reasonably be better answered
+     by expanding to the proposed_context_scope, because it:
+       * requires aggregation of more information than a single
+         current_context_scope slice is likely to contain, OR
+       * involves reflection, evaluation, trends, or change over time, OR
+       * involves superlatives or comparative judgments, OR
+       * explicitly or implicitly asks for exhaustive, holistic,
+         or "everything you know" information about a person,
+         topic, or entity (e.g. "tell me all about X")
+   - false if the question can be adequately answered
+     from the current_context_scope alone
+
+IMPORTANT RULES:
+- Do NOT consider or infer any model answer.
+- Do NOT judge answer quality or completeness.
+- Do NOT assume access to conversations or evidence beyond the scopes given.
+- Be conservative: mark needs_broader_context = true ONLY if expanding
+  to the proposed_context_scope would meaningfully improve the answer.
+
+Return STRICT JSON ONLY with this exact format:
+{
   "needs_broader_context": true or false
 }
 
@@ -73,17 +174,21 @@ Do not include explanations.
 """
 
 
+
 @dataclass
 class RouteNode:
     slice: dict
     score: float
     parent: Optional["RouteNode"]
 
-# @dataclass
-# class ConvoNode:
-#     conversation: dict
-#     score: float
-#     parent: Optional["RouteNode"]
+    def __eq__(self, other):
+        if not isinstance(other, RouteNode):
+            return NotImplemented
+        return self.slice["slice_id"] == other.slice["slice_id"]
+
+    def __hash__(self):
+        return hash(self.slice["slice_id"])
+
 
 def to_float_vector(v):
     # Handle pgvector string "(..)" or "[..]"
@@ -114,69 +219,7 @@ def embed_query(q: str):
     return res.data[0].embedding
 
 
-# ============================================================
-# LLM QUERY FILTERING (TIME + USER)
-# ============================================================
 
-
-# def llm_time_resolver(query: str, now_dt: datetime) -> dict:
-#     now_context = (
-#         "Current time context:\n"
-#         f"- Timestamp: {now_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-#         f"- Day of week: {now_dt.strftime('%A')}\n"
-#         f"- ISO date: {now_dt.date().isoformat()}\n"
-#         "- Weeks start on Monday.\n"
-#     )
-
-#     system_prompt = (
-#         "You are a temporal reasoning assistant.\n\n"
-#         f"{now_context}\n"
-#         "Given a user query, determine if it refers to a specific time period.\n\n"
-#         "Return STRICT JSON with:\n"
-#         "- unit: one of [day, week, month, none]\n"
-#         "- offset: integer relative to the CURRENT period\n"
-#         "  (0=current, -1=previous, -2=two ago, etc)\n"
-#         "Rules:\n"
-#         "- If no time reference exists, return unit=none.\n"
-#         "- Resolve phrases like 'on Thursday' to the MOST RECENT matching day.\n"
-#         "- Do NOT guess if ambiguous; lower confidence instead.\n"
-#         "- Use lowercase true/false/null only if needed.\n\n"
-#         "Examples:\n"
-#         "- 'yesterday' → {\"unit\":\"day\",\"offset\":-1}\n"
-#         "- 'on Thursday' → resolve relative to now\n"
-#         "- 'earlier this week' → {\"unit\":\"week\",\"offset\":0}\n"
-#         "- 'last month' → {\"unit\":\"month\",\"offset\":-1}\n"
-#         "- 'what have I been doing?' → {\"unit\":\"none\",\"offset\":0}\n"
-#     )
-
-#     resp = client.responses.create(
-#         model="gpt-4.1-mini",
-#         input=[
-#             {"role": "system", "content": system_prompt},
-#             {"role": "user", "content": query},
-#         ],
-#         max_output_tokens=100,
-#     )
-
-#     raw = resp.output_text.strip()
-
-
-#     try:
-#         data = json.loads(raw)
-#     except Exception as e:
-#         print("Time resolver JSON error:", e)
-#         print(raw)
-#         return {"unit": "none", "offset": 0}
-
-#     # Hard safety clamps
-#     if data.get("unit") not in ("day", "week", "month", "none"):
-#         data["unit"] = "none"
-#     if not isinstance(data.get("offset"), int):
-#         data["offset"] = 0
-
-#     print(data)
-
-#     return data
 
 def resolve_slice_from_time(unit: str, offsets: List[int], now_dt: datetime):
     if unit == "none":
@@ -186,16 +229,17 @@ def resolve_slice_from_time(unit: str, offsets: List[int], now_dt: datetime):
 
     for offset in offsets:
         if unit == "day":
-            end = day_anchor_from(now_dt) + timedelta(days=offset)
+            end = closest_day(now_dt) + timedelta(days=offset)
             start = end - timedelta(days=1)
 
         elif unit == "week":
-            end = week_anchor_from(now_dt) + timedelta(weeks=offset)
+            end = closest_week(now_dt) + timedelta(weeks=offset)
             start = end - timedelta(weeks=1)
 
         elif unit == "month":
-            end = month_add(month_anchor_from(now_dt), offset)
+            end = month_add(closest_month(now_dt), offset)
             start = month_slice_start(end)
+            # print(closest_month(now_dt))
 
         else:
             continue
@@ -333,7 +377,7 @@ def llm_route_filters(query: str):
 
     try:
         resp_dct = json.loads(resp.output_text)
-        print(resp.output_text)
+        # print(resp.output_text)
         return resp_dct
     except Exception as e:
         # fallback
@@ -358,7 +402,7 @@ def fetch_day_summary(slice_id):
 
 def fetch_completed_months():
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text
         FROM slices
         WHERE slice_type = 'month'
           AND summary_embedding IS NOT NULL
@@ -421,7 +465,7 @@ def fetch_conversations_for_day(day_slice, target_id):
     
     if target_id is None:
         pg_cur.execute("""
-            SELECT conversation_id, summary_embedding
+            SELECT conversation_id, summary_embedding, summary_text
             FROM conversations
             WHERE summary_embedding IS NOT NULL
             AND end_ts IS NOT NULL
@@ -431,7 +475,7 @@ def fetch_conversations_for_day(day_slice, target_id):
         """, (start_ts, end_ts))
     else:
         pg_cur.execute("""
-            SELECT c.conversation_id, c.summary_embedding
+            SELECT c.conversation_id, c.summary_embedding, c.summary_text
             FROM conversations c
             JOIN chats ch ON ch.chat_id = c.chat_id
             WHERE c.summary_embedding IS NOT NULL
@@ -487,7 +531,7 @@ def fetch_slice_summary(slice_id: int):
     }
 
 
-def fetch_user_embeddings_for_slice(slice_id, target_id=None):
+def fetch_user_info_for_slice(slice_id, user_focus=None, target_id=None):
     """
     Fetch user embeddings for a given slice.
     If target_id is provided, filter by user_id as well.
@@ -497,23 +541,21 @@ def fetch_user_embeddings_for_slice(slice_id, target_id=None):
     if target_id is None:
         # No user filter
         pg_cur.execute("""
-            SELECT summary_embedding
+            SELECT summary_embedding, summary_text
             FROM slice_user_embeddings
             WHERE slice_id = %s
         """, (slice_id,))
     else:
         # Filter by user_id
         pg_cur.execute("""
-            SELECT summary_embedding
+            SELECT summary_embedding, summary_text
             FROM slice_user_embeddings
             WHERE slice_id = %s
               AND user_id = %s
         """, (slice_id, target_id))
 
     rows = pg_cur.fetchall()
-    # print(len(rows))
-
-    return [r["summary_embedding"] for r in rows if r["summary_embedding"]]
+    return rows
 
 def fetch_slices_by_parent(slice_type: str, parent_slice_id):
     """
@@ -550,34 +592,29 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
         float score or None if no usable embedding.
     """
     # Conversations: no slice_id → always use summary_embedding
-    # print("XX")
-    # print(type(it))
     if user_focus is None or "slice_id" not in it:
-        # print(it["conversation_id"])
-        emb = it.get("summary_embedding")
-        if emb is None:
-            # print("what the hecko")
-            return None
-        emb = to_float_vector(emb)
-        return cosine(query_vec, emb)
+        best_embedding = it.get("summary_embedding")
+        best_embedding = to_float_vector(best_embedding)
+        best_score = cosine(query_vec, best_embedding)
+        best_summary = it.get("summary_text")
+    else:
+        slice_id = it["slice_id"]
+        user_info = fetch_user_info_for_slice(slice_id, user_focus, target_id)
+        # user_embs = [user["summary_embedding"] for user in user_info]
 
-    # Slices with user_focus=True → use user embeddings
-    # print("Running")
-    slice_id = it["slice_id"]
-    user_embs = fetch_user_embeddings_for_slice(slice_id, target_id)
+        best_score = None
+        best_embedding = None
+        best_summary = None
 
-    if not user_embs:
-        # print("hey....")
-        return None
+        for info in user_info:
+            emb = to_float_vector(info["summary_embedding"])
+            score = cosine(query_vec, emb)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_summary = info["summary_text"]
+                best_embedding = emb
 
-    best_score = None
-    for emb in user_embs:
-        emb = to_float_vector(emb)
-        score = cosine(query_vec, emb)
-        if best_score is None or score > best_score:
-            best_score = score
-
-    return best_score
+    return best_score, best_summary
 
 
 def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3):
@@ -587,18 +624,24 @@ def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3
     """
     
     #print(len(items))
-    scored = []
+    scored = set()
     # print(len(items))
     for it in items:
         # print(type(it))
-        s = score_item(it.slice, query_vec, user_focus=user_focus, target_id=target_id)
+        s, _ = score_item(it.slice, query_vec, user_focus=user_focus, target_id=target_id)
         # print(s)
         if s is not None:
             it.score = s
-            scored.append(it)
-
+            scored.add(it)
+    scored = list(scored)
     scored.sort(key=lambda x: x.score, reverse=True)
-    # print(len(scored))
+
+    # for node in scored[:beam_width]:
+    #     x = node.slice["slice_id"]
+    #     print(x)
+
+    # print("XXXXXXX")
+
     return scored[:beam_width]
 
 
@@ -614,6 +657,16 @@ def fetch_unparented_slices(slice_type):
         return fetch_unparented_days()
     return []
 
+def fetch_slice_by_id(slice_id):
+    pg_cur.execute("""
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text
+        FROM slices
+        WHERE slice_id = %s
+    """, (slice_id,))
+    rows = pg_cur.fetchall()
+    # print(rows)
+    return rows[0]
+
 def fetch_slice_by_exact_window(slice_type, start_ts, end_ts, parent_slices=None):
     """
     Match slice by exact (slice_type, start_ts, end_ts).
@@ -627,7 +680,7 @@ def fetch_slice_by_exact_window(slice_type, start_ts, end_ts, parent_slices=None
     )
 
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text
         FROM slices
         WHERE slice_type = %s
           AND start_ts = %s
@@ -782,7 +835,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
     # -----------------------
     filt = llm_route_filters(query)
     query = filt["clean_query"]
-    print("Cleaned query: ", query)
+    # print("Cleaned query: ", query)
     user_focus = filt["user_focus"]
     target_user = filt["target_user"]
 
@@ -794,6 +847,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
     # Step 3: Resolve time hint (if any)
     # -----------------------
     time_hint_slice_data = None
+    time_info = None
     if time_hint != "":
         now = datetime.now().astimezone()
         time_info = llm_time_resolver(time_hint, now)
@@ -834,8 +888,8 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         parent_beam = beam
 
         if not beam:
-            print("fr")
-            break
+            # print("fr")
+            continue
 
     # print(beams)
 
@@ -857,7 +911,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
 
     scored_convos = []
     for c in conv_candidates:
-        s = score_item(c.slice, query_vec, user_focus=False, target_id=None)
+        s, _ = score_item(c.slice, query_vec, user_focus=False, target_id=None)
         # conversations always use summary_embedding
         if s is not None:
             c.score = s
@@ -876,6 +930,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         convo = convo_node.slice
         score = convo_node.score
         conv_id = convo["conversation_id"]
+        # print(conv_id)
         results.append(
             {
                 "conversation_id": conv_id,
@@ -887,7 +942,7 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
     # Final result
     # -----------------------
     return {
-        "time_hint": time_hint,
+        "time_info": time_info,
         "user_focus": user_focus,
         "target_user": target_user,
         "beam_width": beam_width,
@@ -898,40 +953,63 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
     }
 
 
+def scope_judge(query, answer, level):
+    prior_level = {"month": "week", "week": "day", "day": "conversation"}
+    # resp = client.responses.create(
+    #     model="gpt-4.1-mini",
+    #     input=[
+    #         {"role": "system", "content": SCOPE_JUDGE_SYSTEM_PROMPT},
+    #         {"role": "user", "content": f"Question:\n{query}\n\nCurrent Context Scope:\n{prior_level[level]}\n\nProposed Context Scope: {level}\n\nAnswer:\n{answer}"},
+    #     ],
+    #     max_output_tokens=80,
+    # )
 
-def answer_query(query: str, top_k: int = 5, beam_width: int = 3):
-    """
-    Runs the semantic router, retrieves top_k conversations,
-    and then asks an LLM to answer the query based on those conversations.
-    """
-
-    time_hint = input("\nDo you have a time window as to when to search for this in your messages? Press enter to skip.\n")
-    # 1. Run the hierarchical beam-search router
-    try:
-        routing = route_query(
-            query=query,
-            top_k=top_k,
-            beam_width=beam_width,
-            time_hint=time_hint
-        )
-    except ValueError as e:
-        # Handle cases where no relevant conversations were found
-        error_msg = str(e)
-        return f"I couldn't find any relevant conversations. {error_msg} Please try rephrasing your query or asking about a different time period. Note that you may need to wait until the slice for that day has been created."
-    
-    # print(routing)
-
-
-def scope_judge(query, answer):
-    resp = client.responses.create(
+    resp_inadequacy = client.responses.create(
         model="gpt-4.1-mini",
         input=[
-            {"role": "system", "content": SCOPE_JUDGE_SYSTEM_PROMPT},
-            {"role": "user", "content": f"Question:\n{query}\n\nAnswer:\n{answer}"},
+            {
+                "role": "system",
+                "content": INADEQUACY_JUDGE_SYSTEM_PROMPT,
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Question:\n{query}\n\n"
+                    f"Current Context Scope:\n{prior_level[level]}\n\n"
+                    f"Answer:\n{answer}"
+                ),
+            },
         ],
-        max_output_tokens=80,
+        max_output_tokens=40,
     )
-    return json.loads(resp.output_text)
+
+    resp_needs_context = client.responses.create(
+    model="gpt-4.1-mini",
+        input=[
+            {
+                "role": "system",
+                "content": NEEDS_BROADER_CONTEXT_SYSTEM_PROMPT,
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Question:\n{query}\n\n"
+                    f"Current Context Scope:\n{prior_level[level]}\n\n"
+                    f"Proposed Context Scope:\n{level}"
+                ),
+            },
+        ],
+        max_output_tokens=40,
+    )
+
+    # return json.loads(resp.output_text)
+
+    inadequacy = json.loads(resp_inadequacy.output_text)
+    needs_broader_context = json.loads(resp_needs_context.output_text)
+    result = bool(inadequacy["inadequacy"]) or bool(needs_broader_context["needs_broader_context"])
+    # print(bool(inadequacy["inadequacy"]))
+    # print(bool(needs_broader_context["needs_broader_context"]))
+    return result
 
 def answer_with_context(query, context_text):
     completion = client.responses.create(
@@ -971,30 +1049,16 @@ def query_with_conversations(query, routing):
 
 def fetch_and_score_summaries(slice_ids, query_vec, user_focus, target_id):
     blocks = []
+    # print(user_focus)
+    # print(target_id)
 
     for sid in slice_ids:
-        summary = fetch_slice_summary(sid)
-
-        if not summary or not summary.get("summary_embedding"):
-            continue
-
-        score = score_item(
-            {
-                "slice_id": sid,
-                "summary_embedding": summary["summary_embedding"]
-            },
-            query_vec,
-            user_focus=user_focus,
-            target_id=target_id
-        )
-
-        if score is None:
-            continue
+        score, summary = score_item(fetch_slice_by_id(sid), query_vec, user_focus, target_id)
 
         blocks.append(
             {
                 "score": score,
-                "text": summary["text"]
+                "text": summary
             }
         )
 
@@ -1002,7 +1066,7 @@ def fetch_and_score_summaries(slice_ids, query_vec, user_focus, target_id):
     return blocks
 
 
-def query_with_slice_level(query, routing, level, cumulative):
+def query_with_slice_level(query, routing, level):
     """
     level: 'day' | 'week' | 'month'
     cumulative: bool
@@ -1012,6 +1076,7 @@ def query_with_slice_level(query, routing, level, cumulative):
     user_focus = routing["user_focus"]
     target_user = routing["target_user"]
     target_id = contact_to_id(target_user) if target_user else None
+    # print(slice_paths)
 
     query_vec = embed_query(query)
 
@@ -1040,16 +1105,15 @@ def query_with_slice_level(query, routing, level, cumulative):
             context_blocks.append(
                 f"{lvl.upper()} SUMMARY (score={b['score']:.4f}):\n{b['text']}"
             )
-
-    # print("XXXXXXX")
-    # print(context_blocks)
+    # if level == "month":
+    #     print(context_blocks)
 
     # # Add conversations only if cumulative
     # if cumulative:
-    #     for i, convo in enumerate(routing["top_k_conversations"], 1):
-    #         context_blocks.append(
-    #             f"CONVERSATION {i} (score={convo['score']:.4f}):\n{convo['conversation_text']}"
-    #         )
+    for i, convo in enumerate(routing["top_k_conversations"], 1):
+        context_blocks.append(
+            f"CONVERSATION {i} (score={convo['score']:.4f}):\n{convo['conversation_text']}"
+        )
 
     # Build system prompt
     full_name = USER_PROFILE["full_name"]
@@ -1081,15 +1145,19 @@ def answer_query(query: str, time_hint: str, top_k: int = 5, beam_width: int = 3
     
     answer = query_with_conversations(query, routing)
     LEVELS = ["day", "week", "month"]
+
+    if routing["time_info"] and routing["time_info"]["unit"] != "none":
+        LEVELS = LEVELS[:LEVELS.index(routing["time_info"]["unit"]) + 1]
+
     for level in LEVELS:
-        answer_analysis = scope_judge(query, answer)
+        answer_analysis = scope_judge(query, answer, level)
         # print(answer_analysis["result"], answer_analysis["needs_broader_context"], answer_analysis["inadequacy"])
-        if not answer_analysis["result"]:
-            print("Sufficient answer")
+        if not answer_analysis:
+            # print("Sufficient answer")
             break
         
-        print("expanding up to ", level)
-        answer = query_with_slice_level(query, routing, level, False)
+        # print("expanding up to ", level)
+        answer = query_with_slice_level(query, routing, level)
     return answer
         
 
