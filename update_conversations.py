@@ -6,6 +6,8 @@ from datetime import datetime, timedelta
 import time
 from openai import OpenAI
 from db import get_pg_connection
+from summary_length import target_and_max_output
+from llm_backend import generate as llm_generate
 
 PG_CONN = get_pg_connection()
 pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
@@ -181,7 +183,13 @@ def retrieve_prev_convo_context(chat_id, conversation_id):
         "enhanced_messages": enhanced_text
     }
 
-def build_summary_prompt(conversation_text, previous_context=None):
+def build_summary_prompt(conversation_text, previous_context=None, target_tokens=None):
+    length_instruction = (
+        f"Aim for roughly {target_tokens} tokens -- fragments or incomplete "
+        "sentences are fine, especially for short exchanges. Do not pad a "
+        "brief conversation with extra detail just to reach a length.\n"
+        if target_tokens else ""
+    )
     prompt = (
         "Summarize the following iMessage conversation.\n"
         "Keep it concise, but retain key decisions, requests, and follow-ups.\n\n"
@@ -196,6 +204,7 @@ def build_summary_prompt(conversation_text, previous_context=None):
         "8. Maintain strict speaker attribution. Do NOT merge or confuse who experienced what.\n"
         "9. Resolve pronouns carefully. If uncertain who a pronoun refers to, state it explicitly instead of guessing.\n"
         "10. Accuracy takes priority over conciseness when they conflict.\n"
+        f"11. {length_instruction}"
     )
 
 
@@ -214,15 +223,9 @@ def build_summary_prompt(conversation_text, previous_context=None):
     
     return prompt
 
-def summarize_conversation(prompt):
-    client = OpenAI()
-    response = client.responses.create(
-        model="gpt-4.1-mini",
-        input=prompt,
-        max_output_tokens=300,
-    )
-    summary = response.output_text
-    return summary.strip()
+def summarize_conversation(prompt, max_output_tokens=300):
+    resp = llm_generate(prompt, max_output_tokens=max_output_tokens)
+    return resp.output_text.strip()
 
 def embed_summary(summary):
     client = OpenAI()
@@ -252,8 +255,9 @@ def finish_convo(last_msg):
     # print("Prev Convo Context:")
     # print(prev_context)
     # print()
-    prompt = build_summary_prompt(conversation, prev_context)
-    summary = summarize_conversation(prompt)
+    target_tokens, max_output_tokens = target_and_max_output(conversation, "conversation")
+    prompt = build_summary_prompt(conversation, prev_context, target_tokens=target_tokens)
+    summary = summarize_conversation(prompt, max_output_tokens=max_output_tokens)
     print("Summary:")
     print(summary)
     print()

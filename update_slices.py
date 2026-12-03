@@ -9,6 +9,8 @@ from datetime import timezone
 from db import get_pg_connection
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
+from summary_length import target_and_max_output
+from llm_backend import generate as llm_generate
 
 PG_CONN = get_pg_connection()
 pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
@@ -435,6 +437,7 @@ def get_user_summaries(slice_row: dict) -> Dict[str, List[str]]:
             WHERE c.summary_text IS NOT NULL
               AND c.start_ts >= %s
               AND c.end_ts <= %s
+              AND m.sender_id != 0
             ORDER BY c.start_ts ASC;
         """, (start, end))
 
@@ -474,6 +477,7 @@ def get_user_summaries(slice_row: dict) -> Dict[str, List[str]]:
         SELECT slice_id, user_id, summary_text
         FROM slice_user_embeddings
         WHERE slice_id = ANY(%s)
+          AND user_id != 0
         ORDER BY slice_id ASC, created_at ASC;
     """, (lower_slice_ids,))
 
@@ -496,7 +500,7 @@ def get_user_summaries(slice_row: dict) -> Dict[str, List[str]]:
 #  OPENAI SUMMARIZATION + EMBEDDINGS
 # ============================================================
 
-def build_global_summary_prompt(summaries: List[str], slice_type: str) -> str:
+def build_global_summary_prompt(summaries: List[str], slice_type: str, target_tokens: int) -> str:
     joined = "\n\n".join(summaries)
 
     # Vary instruction based on slice type
@@ -513,13 +517,14 @@ def build_global_summary_prompt(summaries: List[str], slice_type: str) -> str:
         f"It should read like a narrative overview, not a list.\n\n"
 
         "Instructions:\n"
-        "- Write in 1–3 flowing paragraphs.\n"
+        "- Write in flowing prose, fragments or incomplete phrases are fine.\n"
         "- DO NOT use bullet points.\n"
         "- Focus on the most important events, decisions, plans, emotional moments, and patterns.\n"
         "- Abstract away noise and combine related events.\n"
-        "- Preserve meaning while remaining concise. Writing in incomplete sentences, or phrases is okay.\n"
         "- If some conversations are trivial or repetitive, compress or skip them.\n"
-        "- Aim for a response of roughly 500 tokens to cover the major events across all conversations.\n\n"
+        f"- Aim for roughly {target_tokens} tokens. Do not pad the summary to reach this length "
+        "if there is not enough substantive content -- a short period with little happening should "
+        "get a short summary.\n\n"
 
         "Here are the source summaries, in chronological order:\n\n"
         f"{joined}\n\n"
@@ -528,7 +533,7 @@ def build_global_summary_prompt(summaries: List[str], slice_type: str) -> str:
 
 
 
-def build_user_summary_prompt(user_name: str, summaries: List[str]) -> str:
+def build_user_summary_prompt(user_name: str, summaries: List[str], target_tokens: int) -> str:
     joined = "\n\n".join(summaries)
     return (
         f"You are producing a personal summary for the user '{user_name}'.\n\n"
@@ -538,19 +543,16 @@ def build_user_summary_prompt(user_name: str, summaries: List[str]) -> str:
         "- Produce a clean, readable aggregation of the user’s personal interactions.\n"
         "- Focus ONLY on what this user said, received, decided, asked, or planned.\n"
         "- Maintain strict accuracy and do not infer external context.\n"
-        "- Aim for a response of roughly 500 tokens\n\n"
+        f"- Aim for roughly {target_tokens} tokens -- fragments are fine, do not pad the summary "
+        "if this person had little activity in this window.\n\n"
         "Here are the relevant summaries in chronological order:\n\n"
         f"{joined}\n\n"
         "Final Personal Summary:"
     )
 
 
-def summarize_text(text: str) -> str:
-    resp = openai_client.responses.create(
-        model="gpt-4.1-mini",
-        input=text,
-        max_output_tokens=500,
-    )
+def summarize_text(text: str, max_output_tokens: int = 500) -> str:
+    resp = llm_generate(text, max_output_tokens=max_output_tokens)
     return resp.output_text.strip()
 
 
@@ -605,8 +607,10 @@ def finalize_slice(slice_row: dict):
     # ----------------------------------------------------
     lower_summaries = get_lower_summaries(slice_row)
     if lower_summaries:
-        global_prompt = build_global_summary_prompt(lower_summaries, slice_type)
-        global_summary = summarize_text(global_prompt)
+        joined_lower = "\n\n".join(lower_summaries)
+        target_tokens, max_output_tokens = target_and_max_output(joined_lower, f"slice_{slice_type}")
+        global_prompt = build_global_summary_prompt(lower_summaries, slice_type, target_tokens)
+        global_summary = summarize_text(global_prompt, max_output_tokens=max_output_tokens)
         global_embedding = embed_text(global_summary)
     else:
         global_summary = None
@@ -625,8 +629,12 @@ def finalize_slice(slice_row: dict):
 
         for user_id, summary_list in user_map.items():
             username = lookup_contact_name(int(user_id)) or f"User {user_id}"
-            user_prompt = build_user_summary_prompt(username, summary_list)
-            user_summary = summarize_text(user_prompt)
+            joined_user_input = "\n\n".join(summary_list)
+            target_tokens, max_output_tokens = target_and_max_output(
+                joined_user_input, f"peruser_{slice_type}"
+            )
+            user_prompt = build_user_summary_prompt(username, summary_list, target_tokens)
+            user_summary = summarize_text(user_prompt, max_output_tokens=max_output_tokens)
             user_embedding = embed_text(user_summary)
 
             user_summaries[user_id] = user_summary

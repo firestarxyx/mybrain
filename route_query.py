@@ -1,3 +1,4 @@
+import re
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from datetime import datetime
@@ -13,11 +14,12 @@ from db import get_pg_connection
 from typing import Optional
 from dataclasses import dataclass
 from typing import List
+from llm_backend import generate as llm_generate
 
 
 PG_CONN = get_pg_connection()
 pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
-client = OpenAI()
+client = OpenAI()  # embeddings only -- generation calls go through llm_generate
 
 
 # ============================================================
@@ -259,7 +261,84 @@ def resolve_slice_from_time(unit: str, offsets: List[int], now_dt: datetime):
         "slices": slices
     }
 
+_WEEKDAYS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+
+
+def resolve_time_template(text: str, now_dt: datetime) -> Optional[dict]:
+    """
+    Deterministic resolution for common, unambiguous relative-time phrasings
+    (today/yesterday, this/last week/month, "N days/weeks/months ago",
+    "last N days/weeks/months", "last <weekday>"). Returns None if the text
+    doesn't match a known template, so the caller can fall back to the LLM
+    for anything genuinely ambiguous or open-ended.
+
+    Offset semantics match llm_time_resolver's contract exactly: offset=0 is
+    the period containing `now`, offset=-N is N periods before that.
+    """
+    t = text.strip().lower()
+    # normalize "a/an X ago" -> "1 X ago"
+    t = re.sub(r"\b(a|an)\s+(day|week|month)\b", r"1 \2", t)
+
+    if t in ("today",):
+        return {"unit": "day", "offsets": [0]}
+    if t in ("yesterday",):
+        return {"unit": "day", "offsets": [-1]}
+    if t in ("this week", "earlier this week"):
+        return {"unit": "week", "offsets": [0]}
+    if t in ("last week",):
+        return {"unit": "week", "offsets": [-1]}
+    if t in ("this month",):
+        return {"unit": "month", "offsets": [0]}
+    if t in ("last month",):
+        return {"unit": "month", "offsets": [-1]}
+
+    m = re.fullmatch(r"(\d+)\s+days?\s+ago", t)
+    if m:
+        return {"unit": "day", "offsets": [-int(m.group(1))]}
+
+    m = re.fullmatch(r"(\d+)\s+weeks?\s+ago", t)
+    if m:
+        return {"unit": "week", "offsets": [-int(m.group(1))]}
+
+    m = re.fullmatch(r"(\d+)\s+months?\s+ago", t)
+    if m:
+        return {"unit": "month", "offsets": [-int(m.group(1))]}
+
+    m = re.fullmatch(r"last\s+(\d+)\s+days?", t)
+    if m:
+        n = int(m.group(1))
+        return {"unit": "day", "offsets": list(range(-n, 0))}
+
+    m = re.fullmatch(r"last\s+(\d+)\s+weeks?", t)
+    if m:
+        n = int(m.group(1))
+        return {"unit": "week", "offsets": list(range(-n, 0))}
+
+    m = re.fullmatch(r"last\s+(\d+)\s+months?", t)
+    if m:
+        n = int(m.group(1))
+        return {"unit": "month", "offsets": list(range(-n, 0))}
+
+    m = re.fullmatch(r"last\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)", t)
+    if m:
+        target_weekday = _WEEKDAYS[m.group(1)]
+        days_back = (now_dt.weekday() - target_weekday) % 7
+        if days_back == 0:
+            days_back = 7  # "last Monday" on a Monday means the prior one, not today
+        return {"unit": "day", "offsets": [-days_back]}
+
+    return None
+
+
 def llm_time_resolver(query: str, now_dt: datetime) -> dict:
+    template_result = resolve_time_template(query, now_dt)
+    if template_result is not None:
+        print(f"[template match] {query!r} -> {template_result}")
+        return template_result
+
     now_context = (
         "Current time context:\n"
         f"- Timestamp: {now_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
@@ -293,8 +372,7 @@ def llm_time_resolver(query: str, now_dt: datetime) -> dict:
         "- 'what have I been doing?' → {\"unit\":\"none\",\"offsets\":[0]}\n"
     )
 
-    resp = client.responses.create(
-        model="gpt-4.1-mini",
+    resp = llm_generate(
         input=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": query},
@@ -364,8 +442,7 @@ def llm_route_filters(query: str):
     )
 
 
-    resp = client.responses.create(
-        model="gpt-4.1-mini",
+    resp = llm_generate(
         input=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": query}
@@ -1013,8 +1090,7 @@ def scope_judge(query, answer, level):
     #     max_output_tokens=80,
     # )
 
-    resp_inadequacy = client.responses.create(
-        model="gpt-4.1-mini",
+    resp_inadequacy = llm_generate(
         input=[
             {
                 "role": "system",
@@ -1032,8 +1108,7 @@ def scope_judge(query, answer, level):
         max_output_tokens=40,
     )
 
-    resp_needs_context = client.responses.create(
-    model="gpt-4.1-mini",
+    resp_needs_context = llm_generate(
         input=[
             {
                 "role": "system",
@@ -1061,8 +1136,7 @@ def scope_judge(query, answer, level):
     return result
 
 def answer_with_context(query, context_text):
-    completion = client.responses.create(
-        model="gpt-4.1-mini",
+    completion = llm_generate(
         input=[
             {"role": "system", "content": context_text},
             {"role": "user", "content": query},
