@@ -429,13 +429,13 @@ def get_user_summaries(slice_row: dict) -> Dict[str, List[str]]:
     # -------------------------
     if type_ == "day":
         pg_cur.execute("""
-            SELECT m.sender_id, c.summary_text
+            SELECT DISTINCT m.sender_id, c.conversation_id, c.summary_text, c.start_ts
             FROM conversations c
             JOIN messages m ON m.conversation_id = c.conversation_id
             WHERE c.summary_text IS NOT NULL
-              AND c.start_ts >= %s 
+              AND c.start_ts >= %s
               AND c.end_ts <= %s
-            ORDER BY m.timestamp ASC;
+            ORDER BY c.start_ts ASC;
         """, (start, end))
 
         rows = pg_cur.fetchall()
@@ -614,33 +614,38 @@ def finalize_slice(slice_row: dict):
 
     # ----------------------------------------------------
     # PER-USER SUMMARIES
+    # (canonical slices only -- non-canonical offset slices exist purely for
+    # query-time temporal alignment and would otherwise re-summarize the same
+    # per-person activity up to 3-4x redundantly)
     # ----------------------------------------------------
-    user_map = get_user_summaries(slice_row)
     user_summaries = {}
 
-    for user_id, summary_list in user_map.items():
-        username = lookup_contact_name(int(user_id)) or f"User {uid}"
-        user_prompt = build_user_summary_prompt(username, summary_list)
-        user_summary = summarize_text(user_prompt)
-        user_embedding = embed_text(user_summary)
+    if slice_row["canonical"]:
+        user_map = get_user_summaries(slice_row)
 
-        user_summaries[user_id] = user_summary
+        for user_id, summary_list in user_map.items():
+            username = lookup_contact_name(int(user_id)) or f"User {user_id}"
+            user_prompt = build_user_summary_prompt(username, summary_list)
+            user_summary = summarize_text(user_prompt)
+            user_embedding = embed_text(user_summary)
 
-        # STORE IN slice_user_embeddings
-        pg_cur.execute("""
-            INSERT INTO slice_user_embeddings (
+            user_summaries[user_id] = user_summary
+
+            # STORE IN slice_user_embeddings
+            pg_cur.execute("""
+                INSERT INTO slice_user_embeddings (
+                    slice_id,
+                    user_id,
+                    summary_text,
+                    summary_embedding
+                )
+                VALUES (%s, %s, %s, %s);
+            """, (
                 slice_id,
-                user_id,
-                summary_text,
-                summary_embedding
-            )
-            VALUES (%s, %s, %s, %s);
-        """, (
-            slice_id,
-            int(user_id),
-            user_summary,
-            user_embedding
-        ))
+                int(user_id),
+                user_summary,
+                user_embedding
+            ))
 
     # ----------------------------------------------------
     # UPDATE slices TABLE

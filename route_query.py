@@ -219,8 +219,6 @@ def embed_query(q: str):
     return res.data[0].embedding
 
 
-
-
 def resolve_slice_from_time(unit: str, offsets: List[int], now_dt: datetime):
     if unit == "none":
         return None
@@ -672,12 +670,12 @@ def fetch_slice_by_exact_window(slice_type, start_ts, end_ts, parent_slices=None
     Match slice by exact (slice_type, start_ts, end_ts).
     """
 
-    print(
-        f"[DEBUG] fetch_slice_by_exact_window | "
-        f"type={slice_type}, "
-        f"start={start_ts}, "
-        f"end={end_ts}"
-    )
+    # print(
+    #     f"[DEBUG] fetch_slice_by_exact_window | "
+    #     f"type={slice_type}, "
+    #     f"start={start_ts}, "
+    #     f"end={end_ts}"
+    # )
 
     pg_cur.execute("""
         SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text
@@ -690,22 +688,62 @@ def fetch_slice_by_exact_window(slice_type, start_ts, end_ts, parent_slices=None
 
     rows = pg_cur.fetchall()
 
-    print(
-        f"[DEBUG] fetch_slice_by_exact_window | "
-        f"rows_fetched={len(rows)}"
-    )
+    # print(
+    #     f"[DEBUG] fetch_slice_by_exact_window | "
+    #     f"rows_fetched={len(rows)}"
+    # )
 
-    if rows:
-        for r in rows:
-            print(
-                f"[DEBUG]   slice_id={r['slice_id']} "
-                f"({r['slice_type']} "
-                f"{r['start_ts']} → {r['end_ts']})"
-            )
-    else:
-        print("[DEBUG]   no matching slices found")
+    # if rows:
+    #     for r in rows:
+    #         print(
+    #             f"[DEBUG]   slice_id={r['slice_id']} "
+    #             f"({r['slice_type']} "
+    #             f"{r['start_ts']} → {r['end_ts']})"
+    #         )
+    # else:
+    #     print("[DEBUG]   no matching slices found")
 
     return rows
+
+
+# Max distance to search for a nearby offset variant when the exact
+# time-hint window has no matching slice -- one slice-length per level,
+# which naturally covers all defined offsets for that type without
+# bleeding into an adjacent period.
+SLICE_FALLBACK_TOLERANCE = {
+    "day": timedelta(days=1),
+    "week": timedelta(days=7),
+    "month": timedelta(days=31),
+}
+
+
+def fetch_nearest_slice(slice_type, target_start_ts, max_tolerance):
+    """
+    Fallback for fetch_slice_by_exact_window: if no slice exists at the
+    exact computed window, find the closest existing slice of the same
+    type (any offset) within max_tolerance of the target start.
+    """
+    pg_cur.execute("""
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text,
+               ABS(EXTRACT(EPOCH FROM (start_ts - %s))) AS dist_seconds
+        FROM slices
+        WHERE slice_type = %s
+          AND summary_embedding IS NOT NULL
+          AND ABS(EXTRACT(EPOCH FROM (start_ts - %s))) <= %s
+        ORDER BY dist_seconds ASC
+        LIMIT 1;
+    """, (target_start_ts, slice_type, target_start_ts, max_tolerance.total_seconds()))
+
+    row = pg_cur.fetchone()
+    # if row:
+    #     print(
+    #         f"[DEBUG] fetch_nearest_slice | no exact match for {slice_type} "
+    #         f"at {target_start_ts} -- using nearest slice_id={row['slice_id']} "
+    #         f"(start={row['start_ts']}, offset by {row['dist_seconds']/3600:.1f}h)"
+    #     )
+    # else:
+    #     print(f"[DEBUG] fetch_nearest slice | no slice found within tolerance either")
+    return row
 
 
 def fetch_slices(
@@ -732,6 +770,17 @@ def fetch_slices(
             )
             if starting_slice:
                 candidates.append(RouteNode(starting_slice[0], -1, None))
+                continue
+
+            # No exact match -- try the nearest existing slice of the same
+            # type (any offset) before giving up.
+            nearest = fetch_nearest_slice(
+                slice_type=slice_type,
+                target_start_ts=time_slice["start_ts"],
+                max_tolerance=SLICE_FALLBACK_TOLERANCE[slice_type],
+            )
+            if nearest:
+                candidates.append(RouteNode(nearest, -1, None))
             else:
                 raise ValueError(f"Time hint provided does not have valid slice")
         return candidates

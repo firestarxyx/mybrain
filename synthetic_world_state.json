@@ -1,0 +1,111 @@
+{
+  "characters": [
+    {
+      "id": 1,
+      "name": "Sarah",
+      "relationship": "close friend"
+    },
+    {
+      "id": 2,
+      "name": "Mike",
+      "relationship": "college roommate"
+    },
+    {
+      "id": 3,
+      "name": "Priya",
+      "relationship": "coworker"
+    },
+    {
+      "id": 4,
+      "name": "Jordan",
+      "relationship": "sibling"
+    },
+    {
+      "id": 5,
+      "name": "Alex",
+      "relationship": "friend from group chat"
+    }
+  ],
+  "chats": [
+    {
+      "chat_id": "dm_sarah",
+      "participants": [
+        0,
+        1
+      ],
+      "type": "dm"
+    },
+    {
+      "chat_id": "dm_mike",
+      "participants": [
+        0,
+        2
+      ],
+      "type": "dm"
+    },
+    {
+      "chat_id": "dm_priya",
+      "participants": [
+        0,
+        3
+      ],
+      "type": "dm"
+    },
+    {
+      "chat_id": "dm_jordan",
+      "participants": [
+        0,
+        4
+      ],
+      "type": "dm"
+    },
+    {
+      "chat_id": "group_friends",
+      "participants": [
+        0,
+        1,
+        2,
+        5
+      ],
+      "type": "group"
+    }
+  ],
+  "planted_facts": [
+    {
+      "week": 1,
+      "chat_id": "dm_sarah",
+      "about": "Sarah",
+      "mentioned_by": "Sarah",
+      "fact": "Sarah confirms she's moving apartments on March 15th",
+      "query": "When is Sarah moving apartments?",
+      "answer": "March 15th"
+    },
+    {
+      "week": 2,
+      "chat_id": "dm_sarah",
+      "about": "Mike",
+      "mentioned_by": "Sarah",
+      "fact": "Sarah tells you (in your 1:1 chat, where Mike is not a participant) that Mike got a new job offer at a startup called Flux",
+      "query": "What's going on with Mike's job situation?",
+      "answer": "Mike got a new job offer at a startup called Flux (learned from Sarah, in a chat Mike isn't part of)"
+    },
+    {
+      "week": 3,
+      "chat_id": "dm_jordan",
+      "about": "Jordan",
+      "mentioned_by": "Jordan",
+      "fact": "Jordan asks to borrow $200 for car repairs, to be paid back next month",
+      "query": "Did Jordan ask to borrow money? How much and why?",
+      "answer": "$200, for car repairs"
+    },
+    {
+      "week": 4,
+      "chat_id": "dm_priya",
+      "about": "Priya",
+      "mentioned_by": "Priya",
+      "fact": "Priya mentions she's presenting at a conference in Austin the week of the 20th",
+      "query": "Where and when is Priya's conference?",
+      "answer": "Austin, week of the 20th"
+    }
+  ]
+}
