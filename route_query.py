@@ -735,6 +735,9 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
     return best_score, best_summary
 
 
+MENTION_SLOT_COUNT = int(os.environ.get("MENTION_SLOT_COUNT", "3"))
+
+
 def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3):
     """
     Score all items and return the top `beam_width` as a list of (score, item),
@@ -748,9 +751,16 @@ def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3
     prose, so it tends to lose on pure cosine score even when it's the only
     candidate that actually has the answer. To keep beam search from
     pruning it before conversation-level retrieval ever gets a chance to
-    see it, the single best-scoring mention-only slice is guaranteed a beam
-    slot (bumping out the current last-place slice) if it didn't already
-    make the cut on score alone.
+    see it, up to MENTION_SLOT_COUNT of the best-scoring mention-only
+    slices are guaranteed beam slots (bumping out the current worst
+    slot(s)) if they didn't already make the cut on score alone.
+
+    A single guaranteed slot isn't enough when target_id is mentioned in
+    several unrelated slices (common for frequently-discussed people) --
+    whichever mention has the highest raw cosine score gets rescued even
+    if a different, lower-scoring mention is the one actually relevant to
+    this query. Guaranteeing more than one slot gives the right one more
+    chances to survive instead of betting everything on cosine rank alone.
     """
     scored = set()
     for it in items:
@@ -763,19 +773,22 @@ def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3
 
     top = scored[:beam_width]
 
-    if MENTIONS_ENABLED and target_id is not None:
+    if MENTIONS_ENABLED and target_id is not None and MENTION_SLOT_COUNT > 0:
         def is_mention_only(node):
             mentioned = node.slice.get("mentioned_user_ids") or []
             return target_id in mentioned
 
-        if not any(is_mention_only(n) for n in top):
-            mention_candidates = [n for n in scored if is_mention_only(n)]
-            if mention_candidates:
-                best_mention = mention_candidates[0]  # scored list is already sorted desc
-                if top:
-                    top[-1] = best_mention
-                else:
-                    top = [best_mention]
+        already_in = [n for n in top if is_mention_only(n)]
+        needed = MENTION_SLOT_COUNT - len(already_in)
+        if needed > 0:
+            top_ids = {n for n in top}
+            to_add = [n for n in scored if is_mention_only(n) and n not in top_ids][:needed]
+            if to_add:
+                non_mention_in_top = [n for n in top if not is_mention_only(n)]
+                # Bump the worst-scoring non-mention slots to make room.
+                keep_count = max(0, len(top) - len(to_add))
+                kept_non_mention = sorted(non_mention_in_top, key=lambda x: x.score, reverse=True)[:keep_count]
+                top = [n for n in top if is_mention_only(n) or n in kept_non_mention] + to_add
                 top.sort(key=lambda x: x.score, reverse=True)
 
     return top
