@@ -78,7 +78,8 @@
       "mentioned_by": "Sarah",
       "fact": "Sarah confirms she's moving apartments on March 15th",
       "query": "When is Sarah moving apartments?",
-      "answer": "March 15th"
+      "answer": "March 15th",
+      "is_mention_only": false
     },
     {
       "week": 2,
@@ -87,7 +88,8 @@
       "mentioned_by": "Sarah",
       "fact": "Sarah tells you (in your 1:1 chat, where Mike is not a participant) that Mike got a new job offer at a startup called Flux",
       "query": "What's going on with Mike's job situation?",
-      "answer": "Mike got a new job offer at a startup called Flux (learned from Sarah, in a chat Mike isn't part of)"
+      "answer": "Mike got a new job offer at a startup called Flux (learned from Sarah, in a chat Mike isn't part of)",
+      "is_mention_only": true
     },
     {
       "week": 3,
@@ -96,7 +98,8 @@
       "mentioned_by": "Jordan",
       "fact": "Jordan asks to borrow $200 for car repairs, to be paid back next month",
       "query": "Did Jordan ask to borrow money? How much and why?",
-      "answer": "$200, for car repairs"
+      "answer": "$200, for car repairs",
+      "is_mention_only": false
     },
     {
       "week": 4,
@@ -105,7 +108,118 @@
       "mentioned_by": "Priya",
       "fact": "Priya mentions she's presenting at a conference in Austin the week of the 20th",
       "query": "Where and when is Priya's conference?",
-      "answer": "Austin, week of the 20th"
+      "answer": "Austin, week of the 20th",
+      "is_mention_only": false
+    },
+    {
+      "week": 1,
+      "chat_id": "dm_priya",
+      "about": "Jordan",
+      "mentioned_by": "Priya",
+      "fact": "Priya tells you (in your 1:1 chat, where Jordan is not a participant) that Jordan got into a minor car accident but is okay",
+      "query": "Did something happen to Jordan recently? Is he okay?",
+      "answer": "Jordan got into a minor car accident but is okay (learned from Priya, in a chat Jordan isn't part of)",
+      "is_mention_only": true
+    },
+    {
+      "week": 2,
+      "chat_id": "dm_mike",
+      "about": "Priya",
+      "mentioned_by": "Mike",
+      "fact": "Mike tells you (in your 1:1 chat, where Priya is not a participant) that Priya got engaged over the weekend",
+      "query": "Did Priya get engaged? What happened?",
+      "answer": "Priya got engaged over the weekend (learned from Mike, in a chat Priya isn't part of)",
+      "is_mention_only": true
+    },
+    {
+      "week": 3,
+      "chat_id": "group_friends",
+      "about": "Jordan",
+      "mentioned_by": "Alex",
+      "fact": "Alex mentions to the group chat (where Jordan is not a participant) that Jordan is training for a half marathon in May",
+      "query": "Is Jordan training for anything, like a race?",
+      "answer": "Jordan is training for a half marathon in May (mentioned by Alex in the group chat, which Jordan isn't part of)",
+      "is_mention_only": true
+    },
+    {
+      "week": 4,
+      "chat_id": "dm_sarah",
+      "about": "Alex",
+      "mentioned_by": "Sarah",
+      "fact": "Sarah tells you (in your 1:1 chat, where Alex is not a participant) that Alex is thinking about moving to Seattle for a new job",
+      "query": "Is Alex planning on moving anywhere?",
+      "answer": "Alex is thinking about moving to Seattle for a new job (learned from Sarah, in a chat Alex isn't part of)",
+      "is_mention_only": true
+    },
+    {
+      "week": 5,
+      "chat_id": "dm_mike",
+      "about": "Mike",
+      "mentioned_by": "Mike",
+      "fact": "Mike mentions he adopted a dog named Biscuit over the weekend",
+      "query": "Did Mike get a pet recently?",
+      "answer": "Mike adopted a dog named Biscuit",
+      "is_mention_only": false
+    },
+    {
+      "week": 5,
+      "chat_id": "dm_jordan",
+      "about": "Sarah",
+      "mentioned_by": "Jordan",
+      "fact": "Jordan tells you (in your 1:1 chat, where Sarah is not a participant) that Sarah passed her certification exam on the first try",
+      "query": "How did Sarah's exam go?",
+      "answer": "Sarah passed her certification exam on the first try (learned from Jordan, in a chat Sarah isn't part of)",
+      "is_mention_only": true
+    },
+    {
+      "week": 6,
+      "chat_id": "group_friends",
+      "about": "Alex",
+      "mentioned_by": "Alex",
+      "fact": "Alex announces plans to run a 10k charity race downtown next month",
+      "query": "Is Alex doing any races or runs coming up?",
+      "answer": "Alex is running a 10k charity race downtown next month",
+      "is_mention_only": false
+    },
+    {
+      "week": 6,
+      "chat_id": "dm_priya",
+      "about": "Priya",
+      "mentioned_by": "Priya",
+      "fact": "Priya mentions she's dealing with a leaking kitchen faucet and needs a plumber recommendation",
+      "query": "Does Priya need any help with anything around her place?",
+      "answer": "Priya needs a plumber recommendation for a leaking kitchen faucet",
+      "is_mention_only": false
+    },
+    {
+      "week": 6,
+      "chat_id": "dm_sarah",
+      "about": "Priya",
+      "mentioned_by": "Sarah",
+      "fact": "Sarah tells you (in your 1:1 chat, where Priya is not a participant) that Priya is considering switching teams at work to the data science group -- this is the same week Priya separately texts you herself about her plumber situation, so Priya has her own unrelated activity this week too",
+      "query": "Is Priya thinking about changing roles at work?",
+      "answer": "Priya is considering switching teams at work to the data science group (learned from Sarah, in a chat Priya isn't part of)",
+      "is_mention_only": true
+    },
+    {
+      "week": 7,
+      "chat_id": "dm_mike",
+      "about": "Jordan",
+      "mentioned_by": "Mike",
+      "fact": "Mike tells you (in your 1:1 chat, where Jordan is not a participant) that Jordan just got promoted at work to team lead",
+      "query": "Did Jordan get a promotion?",
+      "answer": "Jordan got promoted to team lead at work (learned from Mike, in a chat Jordan isn't part of)",
+      "is_mention_only": true
+    },
+    {
+      "week": 7,
+      "chat_id": "dm_jordan",
+      "about": "Jordan",
+      "mentioned_by": "Jordan",
+      "fact": "Jordan mentions he's finally paid you back the $200 he borrowed for car repairs",
+      "query": "Did Jordan pay back the money he borrowed?",
+      "answer": "Yes, Jordan paid back the $200 he borrowed for car repairs",
+      "is_mention_only": false
     }
   ]
 }

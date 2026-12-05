@@ -3,19 +3,18 @@ from datetime import datetime, timedelta
 from typing import List, Dict, Optional
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from openai import OpenAI
 from handle_to_contact import lookup_contact_name
+import embedding_backend
 from datetime import timezone
 from db import get_pg_connection
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from summary_length import target_and_max_output
 from llm_backend import generate as llm_generate
+from mention_extraction import parse_summary_and_mentions, resolve_mention_ids
 
 PG_CONN = get_pg_connection()
 pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
-
-openai_client = OpenAI()
 
 
 # ============================================================
@@ -411,6 +410,49 @@ def get_lower_summaries(slice_row: dict) -> List[str]:
     return [r["summary_text"] for r in rows if r["summary_text"]]
 
 
+def get_lower_mentioned_ids(slice_row: dict) -> set:
+    """
+    Union of mentioned_user_ids from the lower layer (day<-conversation,
+    week<-day, month<-week). Re-extracting mentions from the global summary
+    text alone loses mentions that got compressed out of the rollup (e.g. a
+    one-off mention in a single conversation can vanish from a day's summary
+    even though it's still correctly stored on that conversation) -- pulling
+    the ids directly from the children guarantees a mention tagged at any
+    lower level survives at least one level up, regardless of what the
+    summarization LLM chose to keep in the prose.
+    """
+    type_ = slice_row["slice_type"]
+    start = slice_row["start_ts"]
+    end = slice_row["end_ts"]
+
+    if type_ == "day":
+        pg_cur.execute("""
+            SELECT mentioned_user_ids
+            FROM conversations
+            WHERE summary_text IS NOT NULL
+              AND start_ts >= %s
+              AND end_ts <= %s;
+        """, (start, end))
+    else:
+        lower_type = "day" if type_ == "week" else "week"
+        pg_cur.execute("""
+            SELECT mentioned_user_ids
+            FROM slices
+            WHERE slice_type = %s
+              AND canonical = TRUE
+              AND summary_text IS NOT NULL
+              AND start_ts >= %s
+              AND end_ts <= %s;
+        """, (lower_type, start, end))
+
+    rows = pg_cur.fetchall()
+    ids = set()
+    for r in rows:
+        if r["mentioned_user_ids"]:
+            ids.update(int(uid) for uid in r["mentioned_user_ids"])
+    return ids
+
+
 # ============================================================
 #  USER-LEVEL SUMMARIES
 # ============================================================
@@ -524,11 +566,19 @@ def build_global_summary_prompt(summaries: List[str], slice_type: str, target_to
         "- If some conversations are trivial or repetitive, compress or skip them.\n"
         f"- Aim for roughly {target_tokens} tokens. Do not pad the summary to reach this length "
         "if there is not enough substantive content -- a short period with little happening should "
-        "get a short summary.\n\n"
+        "get a short summary.\n"
+        "- Also identify any people referred to across these summaries who are notable enough "
+        "to carry into this overview (ignore one-off trivial mentions that don't fit the narrative).\n\n"
+
+        "Return STRICT JSON ONLY in this exact format:\n"
+        '{"summary": "...", "mentions": ["Name1", "Name2"]}\n'
+        "Rules for the JSON:\n"
+        "- If no one notable is mentioned, use an empty list: \"mentions\": []\n"
+        "- Use double quotes, no trailing commas, no extra keys, no prose outside the JSON.\n\n"
 
         "Here are the source summaries, in chronological order:\n\n"
         f"{joined}\n\n"
-        "Final Narrative Summary:"
+        "Final Narrative Summary (as JSON):"
     )
 
 
@@ -556,13 +606,20 @@ def summarize_text(text: str, max_output_tokens: int = 500) -> str:
     return resp.output_text.strip()
 
 
+def summarize_text_with_mentions(text: str, max_output_tokens: int = 500):
+    """Like summarize_text, but for prompts (global slice summaries) that
+    also ask for a mentions list. Returns (summary_text, mention_names)."""
+    resp = llm_generate(text, max_output_tokens=max_output_tokens)
+    raw = resp.output_text.strip()
+    summary, mentions = parse_summary_and_mentions(raw)
+    if summary is None:
+        summary = raw
+        mentions = []
+    return summary.strip(), mentions
+
+
 def embed_text(text: str) -> List[float]:
-    resp = openai_client.embeddings.create(
-        model="text-embedding-3-large",
-        input=text,
-        dimensions=1536
-    )
-    return resp.data[0].embedding
+    return embedding_backend.embed_document(text)
 
 
 # ============================================================
@@ -610,11 +667,12 @@ def finalize_slice(slice_row: dict):
         joined_lower = "\n\n".join(lower_summaries)
         target_tokens, max_output_tokens = target_and_max_output(joined_lower, f"slice_{slice_type}")
         global_prompt = build_global_summary_prompt(lower_summaries, slice_type, target_tokens)
-        global_summary = summarize_text(global_prompt, max_output_tokens=max_output_tokens)
+        global_summary, mention_names = summarize_text_with_mentions(global_prompt, max_output_tokens=max_output_tokens)
         global_embedding = embed_text(global_summary)
     else:
         global_summary = None
         global_embedding = None
+        mention_names = []
 
     # ----------------------------------------------------
     # PER-USER SUMMARIES
@@ -623,9 +681,11 @@ def finalize_slice(slice_row: dict):
     # per-person activity up to 3-4x redundantly)
     # ----------------------------------------------------
     user_summaries = {}
+    active_user_ids = set()
 
     if slice_row["canonical"]:
         user_map = get_user_summaries(slice_row)
+        active_user_ids = {int(uid) for uid in user_map.keys()}
 
         for user_id, summary_list in user_map.items():
             username = lookup_contact_name(int(user_id)) or f"User {user_id}"
@@ -658,12 +718,20 @@ def finalize_slice(slice_row: dict):
     # ----------------------------------------------------
     # UPDATE slices TABLE
     # ----------------------------------------------------
+    mentioned_ids = resolve_mention_ids(mention_names, exclude_ids=active_user_ids)
+    # NOTE: do NOT subtract active_user_ids from get_lower_mentioned_ids() here --
+    # someone can be both actively chatting AND separately mentioned (about something
+    # unrelated) in the same slice. Subtracting dropped real mentions whenever the
+    # mentioned person also happened to have their own activity that day/week/month.
+    mentioned_ids = sorted(set(mentioned_ids) | get_lower_mentioned_ids(slice_row))
+
     pg_cur.execute("""
         UPDATE slices
         SET summary_text = %s,
-            summary_embedding = %s
+            summary_embedding = %s,
+            mentioned_user_ids = %s
         WHERE slice_id = %s;
-    """, (global_summary, global_embedding, slice_id))
+    """, (global_summary, global_embedding, mentioned_ids, slice_id))
 
     update_slice_hierarchy_from_geometry(slice_row)
 

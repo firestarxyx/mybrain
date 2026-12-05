@@ -30,9 +30,11 @@ def setup_database():
                 start_ts TIMESTAMP WITH TIME ZONE NOT NULL,
                 end_ts TIMESTAMP WITH TIME ZONE,
                 summary_text TEXT,
-                summary_embedding vector(1536)
+                summary_embedding vector(768),
+                mentioned_user_ids BIGINT[] NOT NULL DEFAULT ARRAY[]::BIGINT[]
             );
         """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_conversations_mentioned_user_ids ON conversations USING GIN(mentioned_user_ids);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_conversations_chat_id ON conversations(chat_id);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_conversations_start_ts ON conversations(start_ts);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_conversations_end_ts ON conversations(end_ts);")
@@ -76,11 +78,12 @@ def setup_database():
                 canonical BOOLEAN NOT NULL DEFAULT FALSE,
                 parent_slice_id BIGINT,
                 summary_text TEXT,
-                summary_embedding vector(1536),
+                summary_embedding vector(768),
+                mentioned_user_ids BIGINT[] NOT NULL DEFAULT ARRAY[]::BIGINT[],
                 UNIQUE(slice_type, start_ts, end_ts),
-                CONSTRAINT fk_parent_slice 
-                    FOREIGN KEY (parent_slice_id) 
-                    REFERENCES slices(slice_id) 
+                CONSTRAINT fk_parent_slice
+                    FOREIGN KEY (parent_slice_id)
+                    REFERENCES slices(slice_id)
                     ON DELETE SET NULL
             );
         """)
@@ -89,6 +92,7 @@ def setup_database():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_slices_end_ts ON slices(end_ts);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_slices_canonical ON slices(canonical);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_slices_parent_slice_id ON slices(parent_slice_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_slices_mentioned_user_ids ON slices USING GIN(mentioned_user_ids);")
         
         print("👤 Creating slice_user_embeddings table...")
         cur.execute("""
@@ -97,7 +101,7 @@ def setup_database():
                 slice_id BIGINT NOT NULL,
                 user_id BIGINT NOT NULL,
                 summary_text TEXT NOT NULL,
-                summary_embedding vector(1536) NOT NULL,
+                summary_embedding vector(768) NOT NULL,
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
                 CONSTRAINT fk_slice 
                     FOREIGN KEY (slice_id) 

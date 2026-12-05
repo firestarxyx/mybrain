@@ -1,9 +1,7 @@
 """
 Shared LLM client configuration for generation calls (summarization, query
-routing, answer synthesis). Embeddings are NOT covered here -- they stay on
-OpenAI's text-embedding-3-large, since every vector column in the schema is
-hardcoded to 1536 dimensions and swapping embedding models would require a
-schema migration, not just a client change.
+routing, answer synthesis). Embeddings are NOT covered here -- see
+embedding_backend.py (embeddinggemma via Ollama, 768-dim).
 
 Toggle backend via the LLM_BACKEND env var: "openai" (default) or "ollama".
 Both backends are used through the same OpenAI SDK client interface --
@@ -35,12 +33,15 @@ def get_model() -> str:
     return GENERATION_MODEL
 
 
-def generate(input, max_output_tokens: int, model: str = None):
+def generate(input, max_output_tokens: int, model: str = None, temperature: float = None):
     """Thin wrapper around .responses.create(...), returning the raw response
     object so call sites keep using resp.output_text exactly as before --
     only the client/model selection changes by backend, not the call shape."""
-    return _client.responses.create(
+    kwargs = dict(
         model=model or GENERATION_MODEL,
         input=input,
         max_output_tokens=max_output_tokens,
     )
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    return _client.responses.create(**kwargs)

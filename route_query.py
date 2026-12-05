@@ -1,9 +1,9 @@
+import os
 import re
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from datetime import datetime
 import numpy as np
-from openai import OpenAI
 from handle_to_contact import lookup_contact_name
 from handle_to_contact import contact_to_id
 import json
@@ -15,11 +15,16 @@ from typing import Optional
 from dataclasses import dataclass
 from typing import List
 from llm_backend import generate as llm_generate
+import embedding_backend
 
 
 PG_CONN = get_pg_connection()
 pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
-client = OpenAI()  # embeddings only -- generation calls go through llm_generate
+
+# Testing toggle for the mentions/references feature -- lets routing be
+# A/B'd with mentions on vs. off against the same stored data, since
+# mentioned_user_ids is still populated either way regardless of this flag.
+MENTIONS_ENABLED = os.environ.get("MENTIONS_ENABLED", "true").lower() != "false"
 
 
 # ============================================================
@@ -213,12 +218,7 @@ def cosine(a, b):
 
 
 def embed_query(q: str):
-    res = client.embeddings.create(
-        model="text-embedding-3-large",
-        input=q,
-        dimensions=1536
-    )
-    return res.data[0].embedding
+    return embedding_backend.embed_query(q)
 
 
 def resolve_slice_from_time(unit: str, offsets: List[int], now_dt: datetime):
@@ -448,6 +448,7 @@ def llm_route_filters(query: str):
             {"role": "user", "content": query}
         ],
         max_output_tokens=150,
+        temperature=0,
     )
 
     try:
@@ -477,7 +478,7 @@ def fetch_day_summary(slice_id):
 
 def fetch_completed_months():
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text, mentioned_user_ids
         FROM slices
         WHERE slice_type = 'month'
           AND summary_embedding IS NOT NULL
@@ -492,7 +493,7 @@ def fetch_unparented_weeks():
     These represent currently active / incomplete months.
     """
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, mentioned_user_ids
         FROM slices
         WHERE slice_type = 'week'
           AND summary_embedding IS NOT NULL
@@ -503,7 +504,7 @@ def fetch_unparented_weeks():
 
 def fetch_weeks_for_month(month_slice_id):
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, mentioned_user_ids
         FROM slices
         WHERE slice_type = 'week'
           AND summary_embedding IS NOT NULL
@@ -514,7 +515,7 @@ def fetch_weeks_for_month(month_slice_id):
 
 def fetch_unparented_days():
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, mentioned_user_ids
         FROM slices
         WHERE slice_type = 'day'
           AND summary_embedding IS NOT NULL
@@ -525,7 +526,7 @@ def fetch_unparented_days():
 
 def fetch_days_for_week(week_slice_id):
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, mentioned_user_ids
         FROM slices
         WHERE slice_type = 'day'
           AND summary_embedding IS NOT NULL
@@ -537,10 +538,10 @@ def fetch_days_for_week(week_slice_id):
 def fetch_conversations_for_day(day_slice, target_id):
     start_ts = day_slice["start_ts"]
     end_ts = day_slice["end_ts"]
-    
+
     if target_id is None:
         pg_cur.execute("""
-            SELECT conversation_id, summary_embedding, summary_text
+            SELECT conversation_id, summary_embedding, summary_text, mentioned_user_ids
             FROM conversations
             WHERE summary_embedding IS NOT NULL
             AND end_ts IS NOT NULL
@@ -548,9 +549,28 @@ def fetch_conversations_for_day(day_slice, target_id):
             AND end_ts <= %s
             ORDER BY start_ts ASC;
         """, (start_ts, end_ts))
-    else:
+    elif MENTIONS_ENABLED:
+        # Include a conversation if target_id either participated in it
+        # OR was merely mentioned in it -- a conversation X never spoke in
+        # can still be relevant to a query about X (e.g. someone else
+        # talking about them), as long as it's within this day's window.
         pg_cur.execute("""
-            SELECT c.conversation_id, c.summary_embedding, c.summary_text
+            SELECT c.conversation_id, c.summary_embedding, c.summary_text, c.mentioned_user_ids,
+                   (%s = ANY(ch.participants)) AS is_participant
+            FROM conversations c
+            JOIN chats ch ON ch.chat_id = c.chat_id
+            WHERE c.summary_embedding IS NOT NULL
+            AND (%s = ANY(ch.participants) OR %s = ANY(c.mentioned_user_ids))
+            AND c.end_ts IS NOT NULL
+            AND c.start_ts >= %s
+            AND c.end_ts <= %s
+            ORDER BY c.start_ts ASC;
+        """, (target_id, target_id, target_id, start_ts, end_ts))
+    else:
+        # Mentions disabled -- original participant-only filter.
+        pg_cur.execute("""
+            SELECT c.conversation_id, c.summary_embedding, c.summary_text, c.mentioned_user_ids,
+                   TRUE AS is_participant
             FROM conversations c
             JOIN chats ch ON ch.chat_id = c.chat_id
             WHERE c.summary_embedding IS NOT NULL
@@ -689,6 +709,23 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
                 best_summary = info["summary_text"]
                 best_embedding = emb
 
+        # Also consider the slice's global summary if target_id was merely
+        # mentioned there, and take whichever score is higher. This can't
+        # be a "best_score is None" fallback: target_id may have genuine
+        # (but unrelated) per-user activity in this slice on the same day
+        # they were also mentioned elsewhere in it, and that unrelated
+        # activity would otherwise shadow the real mention-based match by
+        # giving best_score a value before the mention path ever runs.
+        if MENTIONS_ENABLED and target_id is not None:
+            mentioned = it.get("mentioned_user_ids") or []
+            if target_id in mentioned and it.get("summary_embedding") is not None:
+                mention_embedding = to_float_vector(it["summary_embedding"])
+                mention_score = cosine(query_vec, mention_embedding)
+                if best_score is None or mention_score > best_score:
+                    best_score = mention_score
+                    best_summary = it.get("summary_text")
+                    best_embedding = mention_embedding
+
     return best_score, best_summary
 
 
@@ -696,28 +733,46 @@ def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3
     """
     Score all items and return the top `beam_width` as a list of (score, item),
     sorted by score desc.
+
+    When mentions are enabled and target_id is set, a slice where target_id
+    was merely mentioned (not an active participant) is usually competing
+    against slices full of target_id's own unrelated activity, or other
+    people's much more topically relevant activity -- its one relevant
+    mention is diluted into a day/week/month's worth of global summary
+    prose, so it tends to lose on pure cosine score even when it's the only
+    candidate that actually has the answer. To keep beam search from
+    pruning it before conversation-level retrieval ever gets a chance to
+    see it, the single best-scoring mention-only slice is guaranteed a beam
+    slot (bumping out the current last-place slice) if it didn't already
+    make the cut on score alone.
     """
-    
-    #print(len(items))
     scored = set()
-    # print(len(items))
     for it in items:
-        # print(type(it))
         s, _ = score_item(it.slice, query_vec, user_focus=user_focus, target_id=target_id)
-        # print(s)
         if s is not None:
             it.score = s
             scored.add(it)
     scored = list(scored)
     scored.sort(key=lambda x: x.score, reverse=True)
 
-    # for node in scored[:beam_width]:
-    #     x = node.slice["slice_id"]
-    #     print(x)
+    top = scored[:beam_width]
 
-    # print("XXXXXXX")
+    if MENTIONS_ENABLED and target_id is not None:
+        def is_mention_only(node):
+            mentioned = node.slice.get("mentioned_user_ids") or []
+            return target_id in mentioned
 
-    return scored[:beam_width]
+        if not any(is_mention_only(n) for n in top):
+            mention_candidates = [n for n in scored if is_mention_only(n)]
+            if mention_candidates:
+                best_mention = mention_candidates[0]  # scored list is already sorted desc
+                if top:
+                    top[-1] = best_mention
+                else:
+                    top = [best_mention]
+                top.sort(key=lambda x: x.score, reverse=True)
+
+    return top
 
 
 def fetch_child_slices(slice_type, parent_slice_id):
@@ -734,7 +789,7 @@ def fetch_unparented_slices(slice_type):
 
 def fetch_slice_by_id(slice_id):
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text, mentioned_user_ids
         FROM slices
         WHERE slice_id = %s
     """, (slice_id,))
@@ -755,7 +810,7 @@ def fetch_slice_by_exact_window(slice_type, start_ts, end_ts, parent_slices=None
     # )
 
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text, mentioned_user_ids
         FROM slices
         WHERE slice_type = %s
           AND start_ts = %s
@@ -801,7 +856,7 @@ def fetch_nearest_slice(slice_type, target_start_ts, max_tolerance):
     type (any offset) within max_tolerance of the target start.
     """
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text,
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text, mentioned_user_ids,
                ABS(EXTRACT(EPOCH FROM (start_ts - %s))) AS dist_seconds
         FROM slices
         WHERE slice_type = %s
@@ -1057,11 +1112,20 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
         score = convo_node.score
         conv_id = convo["conversation_id"]
         # print(conv_id)
+        # "is_participant" is only present when target_id was set (person-focused
+        # query); mention-only means target_id shows up in mentioned_user_ids but
+        # the person never actually participated in this conversation.
+        is_mention_only = (
+            target_id is not None
+            and convo.get("is_participant") is False
+        )
         results.append(
             {
                 "conversation_id": conv_id,
                 "score": score,
                 "conversation_text": fetch_conversation_text(conv_id),
+                "summary_text": convo.get("summary_text"),
+                "is_mention_only": is_mention_only,
             }
         )
     # -----------------------
@@ -1141,7 +1205,8 @@ def answer_with_context(query, context_text):
             {"role": "system", "content": context_text},
             {"role": "user", "content": query},
         ],
-        max_output_tokens=400
+        max_output_tokens=400,
+        temperature=0,
     )
     return completion.output_text
 
@@ -1151,10 +1216,23 @@ def query_with_conversations(query, routing):
     if not top_convos:
         return "I couldn't find any relevant conversations. Please try rephrasing your query or asking about a different time period. Note that you may need to wait until the slice for that day has been created."
 
+    target_user = routing.get("target_user")
     context_blocks = []
     for i, convo in enumerate(top_convos, start=1):
+        tag = (
+            f" [{target_user} was MENTIONED by others here, but did not participate]"
+            if convo.get("is_mention_only")
+            else ""
+        )
+        # Deliberately NOT showing the raw similarity score here --
+        # eval_context_presentation.py found the answer-synthesis LLM
+        # treats it as a confidence signal and gets misled by small,
+        # not-very-meaningful cosine deltas (confirmed with both OpenAI
+        # and zerank scores, and even after a real rerank reordered the
+        # candidates correctly) -- hiding it measurably improved accuracy
+        # on mention-only queries without needing a score at all.
         context_blocks.append(
-            f"Conversation {i} (score={convo['score']:.4f}):\n{convo['conversation_text']}"
+            f"Conversation {i}{tag}:\n{convo['conversation_text']}"
         )
 
     context_text = "\n\n".join(context_blocks)
@@ -1163,6 +1241,10 @@ def query_with_conversations(query, routing):
 
     system_prompt = (
         "You are an assistant with access to retrieved conversations. "
+        "Some conversations are tagged as containing only a MENTION of the "
+        "query's target person rather than their direct participation -- treat "
+        "such content as secondhand/hearsay and say so explicitly if you rely on it, "
+        "rather than presenting it with the same confidence as the person's own words. "
         "Answer the user's question ONLY using the information in the provided conversations. "
         f"If the conversations do not contain the needed information, say so clearly. Note that the person querying is {full_name}, so respond as if you are answering to {name}.\n\n"
         "Conversations:\n" + context_text
@@ -1225,8 +1307,9 @@ def query_with_slice_level(query, routing, level):
         )
 
         for b in blocks:
+            # Score deliberately omitted -- see query_with_conversations for why.
             context_blocks.append(
-                f"{lvl.upper()} SUMMARY (score={b['score']:.4f}):\n{b['text']}"
+                f"{lvl.upper()} SUMMARY:\n{b['text']}"
             )
     # if level == "month":
     #     print(context_blocks)
@@ -1234,8 +1317,13 @@ def query_with_slice_level(query, routing, level):
     # # Add conversations only if cumulative
     # if cumulative:
     for i, convo in enumerate(routing["top_k_conversations"], 1):
+        tag = (
+            f" [{target_user} was MENTIONED by others here, but did not participate]"
+            if convo.get("is_mention_only")
+            else ""
+        )
         context_blocks.append(
-            f"CONVERSATION {i} (score={convo['score']:.4f}):\n{convo['conversation_text']}"
+            f"CONVERSATION {i}{tag}:\n{convo['conversation_text']}"
         )
 
     # Build system prompt

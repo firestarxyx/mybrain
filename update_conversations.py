@@ -4,10 +4,11 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from datetime import datetime, timedelta
 import time
-from openai import OpenAI
 from db import get_pg_connection
+import embedding_backend
 from summary_length import target_and_max_output
 from llm_backend import generate as llm_generate
+from mention_extraction import parse_summary_and_mentions, resolve_mention_ids
 
 PG_CONN = get_pg_connection()
 pg_cur = PG_CONN.cursor(cursor_factory=RealDictCursor)
@@ -205,6 +206,14 @@ def build_summary_prompt(conversation_text, previous_context=None, target_tokens
         "9. Resolve pronouns carefully. If uncertain who a pronoun refers to, state it explicitly instead of guessing.\n"
         "10. Accuracy takes priority over conciseness when they conflict.\n"
         f"11. {length_instruction}"
+        "12. Also identify any people mentioned in the conversation who are NOT "
+        "senders in it -- i.e. third parties referred to, not participants.\n\n"
+        "Return STRICT JSON ONLY in this exact format:\n"
+        '{"summary": "...", "mentions": ["Name1", "Name2"]}\n'
+        "Rules for the JSON:\n"
+        "- \"mentions\" must only include people other than the senders shown below.\n"
+        "- If no one else is mentioned, use an empty list: \"mentions\": []\n"
+        "- Use double quotes, no trailing commas, no extra keys, no prose outside the JSON.\n"
     )
 
 
@@ -224,18 +233,20 @@ def build_summary_prompt(conversation_text, previous_context=None, target_tokens
     return prompt
 
 def summarize_conversation(prompt, max_output_tokens=300):
+    """Returns (summary_text, mention_names) -- mention_names is unresolved
+    (not yet mapped to handle ids; caller resolves via resolve_mention_ids)."""
     resp = llm_generate(prompt, max_output_tokens=max_output_tokens)
-    return resp.output_text.strip()
+    raw = resp.output_text.strip()
+    summary, mentions = parse_summary_and_mentions(raw)
+    if summary is None:
+        # Malformed/unparseable JSON -- fall back to treating the raw
+        # output as the summary itself, with no mentions recorded.
+        summary = raw
+        mentions = []
+    return summary.strip(), mentions
 
 def embed_summary(summary):
-    client = OpenAI()
-    response = client.embeddings.create(
-        model="text-embedding-3-large",
-        input=summary,
-        dimensions=1536
-    )
-    vector = response.data[0].embedding  
-    return vector
+    return embedding_backend.embed_document(summary)
 
 def finish_convo(last_msg):
     convo_id = last_msg["conversation_id"]
@@ -257,12 +268,15 @@ def finish_convo(last_msg):
     # print()
     target_tokens, max_output_tokens = target_and_max_output(conversation, "conversation")
     prompt = build_summary_prompt(conversation, prev_context, target_tokens=target_tokens)
-    summary = summarize_conversation(prompt, max_output_tokens=max_output_tokens)
+    summary, mention_names = summarize_conversation(prompt, max_output_tokens=max_output_tokens)
     print("Summary:")
     print(summary)
     print()
     summary_embedding = embed_summary(summary)
-    print()
+
+    participant_ids = {int(m["sender_id"]) for m in convo_msgs}
+    mentioned_ids = resolve_mention_ids(mention_names, exclude_ids=participant_ids)
+    print("Mentions:", mentioned_ids)
     print()
     print()
 
@@ -270,9 +284,10 @@ def finish_convo(last_msg):
         UPDATE conversations
         SET end_ts = %s,
             summary_text = %s,
-            summary_embedding = %s
+            summary_embedding = %s,
+            mentioned_user_ids = %s
         WHERE conversation_id = %s;
-    """, (last_msg["timestamp"], summary, summary_embedding, convo_id))
+    """, (last_msg["timestamp"], summary, summary_embedding, mentioned_ids, convo_id))
 
     PG_CONN.commit()
 

@@ -85,7 +85,7 @@ def run_for_backend(backend: str):
         target, max_out = sl.target_and_max_output(text, "conversation")
         from update_conversations import build_summary_prompt, summarize_conversation
         prompt = build_summary_prompt(text, target_tokens=target)
-        summary = summarize_conversation(prompt, max_output_tokens=max_out)
+        summary, _mentions = summarize_conversation(prompt, max_output_tokens=max_out)
         actual_tokens = sl.count_tokens(summary)
         results["summarization"].append({
             "label": label,

@@ -52,7 +52,10 @@ DEFAULT_WORLD_STATE = {
     # Each fact: planted in `week`, with a `query` you'll later ask the system
     # and the `answer` you already know is correct. `mentioned_by` can differ
     # from `about` to test the mention/reference gap (person discussed by
-    # someone else, not the person themself).
+    # someone else, not the person themself). `is_mention_only` marks facts
+    # where `about` is NOT a participant in `chat_id` at all -- these are the
+    # cases the mentions/references feature is specifically meant to surface;
+    # see eval_mentions_routing.py for the before/after comparison.
     "planted_facts": [
         {
             "week": 1,
@@ -62,15 +65,17 @@ DEFAULT_WORLD_STATE = {
             "fact": "Sarah confirms she's moving apartments on March 15th",
             "query": "When is Sarah moving apartments?",
             "answer": "March 15th",
+            "is_mention_only": False,
         },
         {
             "week": 2,
-            "chat_id": "group_friends",
+            "chat_id": "dm_sarah",
             "about": "Mike",
-            "mentioned_by": "Alex",
-            "fact": "Alex mentions to the group that Mike got a new job offer at a startup, but Mike himself doesn't post about it this week",
+            "mentioned_by": "Sarah",
+            "fact": "Sarah tells you (in your 1:1 chat, where Mike is not a participant) that Mike got a new job offer at a startup called Flux",
             "query": "What's going on with Mike's job situation?",
-            "answer": "Mike got a new job offer at a startup (mentioned by Alex, not Mike directly)",
+            "answer": "Mike got a new job offer at a startup called Flux (learned from Sarah, in a chat Mike isn't part of)",
+            "is_mention_only": True,
         },
         {
             "week": 3,
@@ -80,6 +85,7 @@ DEFAULT_WORLD_STATE = {
             "fact": "Jordan asks to borrow $200 for car repairs, to be paid back next month",
             "query": "Did Jordan ask to borrow money? How much and why?",
             "answer": "$200, for car repairs",
+            "is_mention_only": False,
         },
         {
             "week": 4,
@@ -89,6 +95,47 @@ DEFAULT_WORLD_STATE = {
             "fact": "Priya mentions she's presenting at a conference in Austin the week of the 20th",
             "query": "Where and when is Priya's conference?",
             "answer": "Austin, week of the 20th",
+            "is_mention_only": False,
+        },
+        {
+            "week": 1,
+            "chat_id": "dm_priya",
+            "about": "Jordan",
+            "mentioned_by": "Priya",
+            "fact": "Priya tells you (in your 1:1 chat, where Jordan is not a participant) that Jordan got into a minor car accident but is okay",
+            "query": "Did something happen to Jordan recently? Is he okay?",
+            "answer": "Jordan got into a minor car accident but is okay (learned from Priya, in a chat Jordan isn't part of)",
+            "is_mention_only": True,
+        },
+        {
+            "week": 2,
+            "chat_id": "dm_mike",
+            "about": "Priya",
+            "mentioned_by": "Mike",
+            "fact": "Mike tells you (in your 1:1 chat, where Priya is not a participant) that Priya got engaged over the weekend",
+            "query": "Did Priya get engaged? What happened?",
+            "answer": "Priya got engaged over the weekend (learned from Mike, in a chat Priya isn't part of)",
+            "is_mention_only": True,
+        },
+        {
+            "week": 3,
+            "chat_id": "group_friends",
+            "about": "Jordan",
+            "mentioned_by": "Alex",
+            "fact": "Alex mentions to the group chat (where Jordan is not a participant) that Jordan is training for a half marathon in May",
+            "query": "Is Jordan training for anything, like a race?",
+            "answer": "Jordan is training for a half marathon in May (mentioned by Alex in the group chat, which Jordan isn't part of)",
+            "is_mention_only": True,
+        },
+        {
+            "week": 4,
+            "chat_id": "dm_sarah",
+            "about": "Alex",
+            "mentioned_by": "Sarah",
+            "fact": "Sarah tells you (in your 1:1 chat, where Alex is not a participant) that Alex is thinking about moving to Seattle for a new job",
+            "query": "Is Alex planning on moving anywhere?",
+            "answer": "Alex is thinking about moving to Seattle for a new job (learned from Sarah, in a chat Alex isn't part of)",
+            "is_mention_only": True,
         },
     ],
 }
@@ -105,15 +152,24 @@ def load_world_state():
 # GENERATION
 # ============================================================
 
-def call_ollama(prompt: str) -> str:
-    resp = requests.post(OLLAMA_URL, json={
-        "model": MODEL,
-        "prompt": prompt,
-        "stream": False,
-        "options": {"temperature": 0.9},
-    }, timeout=180)
-    resp.raise_for_status()
-    return resp.json()["response"]
+def call_ollama(prompt: str, max_retries: int = 3) -> str:
+    import time as _time
+    last_exc = None
+    for attempt in range(max_retries):
+        try:
+            resp = requests.post(OLLAMA_URL, json={
+                "model": MODEL,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"temperature": 0.9},
+            }, timeout=180)
+            resp.raise_for_status()
+            return resp.json()["response"]
+        except requests.exceptions.RequestException as e:
+            last_exc = e
+            print(f"  [WARN] ollama call failed (attempt {attempt+1}/{max_retries}): {e}")
+            _time.sleep(5)
+    raise last_exc
 
 
 def build_week_prompt(world_state, week_num, chat, facts_this_chat, running_summary,
@@ -243,15 +299,36 @@ def assign_timestamps(messages, corpus_start: datetime):
     return out
 
 
+CHECKPOINT_PATH = Path("synthetic_raw_messages.checkpoint.json")
+
+
 def main(num_weeks=4):
     world_state = load_world_state()
-    running_summaries = {}
-    all_raw_messages = []
 
-    for week_num in range(1, num_weeks + 1):
+    if CHECKPOINT_PATH.exists():
+        ckpt = json.loads(CHECKPOINT_PATH.read_text())
+        start_week = ckpt["next_week"]
+        running_summaries = ckpt["running_summaries"]
+        all_raw_messages = ckpt["all_raw_messages"]
+        print(f"Resuming from checkpoint: weeks 1-{start_week-1} already done, "
+              f"{len(all_raw_messages)} messages so far.")
+    else:
+        start_week = 1
+        running_summaries = {}
+        all_raw_messages = []
+
+    for week_num in range(start_week, num_weeks + 1):
         print(f"\n=== Generating week {week_num}/{num_weeks} ===")
         week_msgs = generate_week(world_state, week_num, running_summaries)
         all_raw_messages.extend(week_msgs)
+        # Checkpoint after every week so a crash (e.g. a transient Ollama
+        # error) doesn't lose hours of prior generation -- rerun main() and
+        # it picks up from the last completed week.
+        CHECKPOINT_PATH.write_text(json.dumps(
+            {"next_week": week_num + 1, "running_summaries": running_summaries,
+             "all_raw_messages": all_raw_messages},
+            indent=2,
+        ))
 
     corpus_start = datetime(2026, 1, 1)
     final_messages = assign_timestamps(all_raw_messages, corpus_start)
@@ -259,6 +336,8 @@ def main(num_weeks=4):
     OUTPUT_PATH.write_text(json.dumps(final_messages, indent=2))
     print(f"\nWrote {len(final_messages)} messages to {OUTPUT_PATH}")
     print(f"World state (characters, chats, planted facts + ground-truth answers): {WORLD_STATE_PATH}")
+    if CHECKPOINT_PATH.exists():
+        CHECKPOINT_PATH.unlink()
 
 
 if __name__ == "__main__":

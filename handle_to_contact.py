@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import glob
 import re
@@ -222,14 +223,42 @@ def print_people_and_handles():
 # Build lookup: handle_id → contact name
 # ========================================
 
+def build_lookup_from_synthetic_db():
+    """
+    PGDATABASE-driven bypass for synthetic/test runs: build the handle_id ->
+    name lookup purely from the contact_ids table (populated directly by
+    load_synthetic_data.py) instead of touching the real AddressBook/chat.db
+    on disk. Without this, build_lookup() always resolves names against your
+    real contacts regardless of which Postgres database is targeted, which
+    silently breaks any person-focused query against synthetic data.
+    """
+    global canonical_lookup_cache
+    cur = _get_pg_cursor()
+    cur.execute("SELECT contact_name, canonical_handle_id FROM contact_ids;")
+    rows = cur.fetchall()
+
+    lookup = {0: USER_PROFILE["full_name"]}
+    canonical_lookup = {}
+    for row in rows:
+        hid = row["canonical_handle_id"]
+        lookup[hid] = row["contact_name"]
+        canonical_lookup[hid] = hid
+
+    canonical_lookup_cache = canonical_lookup
+    return lookup
+
+
 def build_lookup():
+    if os.environ.get("PGDATABASE"):
+        return build_lookup_from_synthetic_db()
+
     contacts = load_contacts()          # phone/email → name
     # print(contacts)
     handles = load_handle_table()       # ROWID, id (raw strings from chat.db)
     # print("AA")
     # print(len(contacts))
     # print(len(handles))
-    
+
     # Load existing canonical mappings from Postgres
     contact_mappings = get_contact_mappings()  # name → canonical_handle_id
     # print(contact_mappings)
