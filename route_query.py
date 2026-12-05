@@ -430,6 +430,12 @@ def llm_route_filters(query: str):
 
         "2. A `user_focus`: true/false (keep lowercase).\n"
         "   true if the answer to the query would be found in interactions with a specific person.\n"
+        "   Any query that names a specific person is about that person -- this includes "
+        "questions about an event or achievement happening TO them (a promotion, an award, "
+        "a new job, an injury, a breakup, etc.), not just direct conversations with them.\n"
+        "   Example: 'Did Jordan get a promotion?' -> user_focus=true, target_user='Jordan' "
+        "(the word 'promotion' does not make this a general-topic query -- it is still "
+        "specifically about Jordan).\n"
         "\n"
         "3. A `target_user`: the person's name if applicable, otherwise null.\n"
         "Return STRICT JSON ONLY in the format:\n"
@@ -1082,9 +1088,18 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
     # Step 5: Conversation ranking (top-k)
     # -----------------------
     conv_candidates = []
+    seen_conv_ids = set()
     for day in day_beam:
         day_convos = fetch_conversations_for_day(day.slice, target_id)
         for convo in day_convos:
+            # The beam can contain multiple day-slice rows (canonical + offset
+            # variants) covering overlapping calendar time, which otherwise
+            # fetches and scores the same conversation more than once --
+            # silently squeezing a distinct candidate out of the final top-k.
+            conv_id = convo["conversation_id"]
+            if conv_id in seen_conv_ids:
+                continue
+            seen_conv_ids.add(conv_id)
             conv_candidates.append(RouteNode(convo, -1, day))
 
     if not conv_candidates:
