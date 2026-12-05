@@ -735,63 +735,105 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
     return best_score, best_summary
 
 
-MENTION_SLOT_COUNT = int(os.environ.get("MENTION_SLOT_COUNT", "3"))
+def score_participant(it, query_vec, target_id):
+    """
+    Score a slice using ONLY target_id's own per-user embedding (participant
+    activity) -- no fallback to the slice's global/mention embedding. Returns
+    (score, summary_text) or (None, None) if target_id has no per-user
+    embedding for this slice.
+    """
+    if "slice_id" not in it:
+        return None, None
+    user_info = fetch_user_info_for_slice(it["slice_id"], True, target_id)
+    if not user_info:
+        return None, None
+    best_score, best_summary = None, None
+    for info in user_info:
+        emb = to_float_vector(info["summary_embedding"])
+        score = cosine(query_vec, emb)
+        if best_score is None or score > best_score:
+            best_score, best_summary = score, info["summary_text"]
+    return best_score, best_summary
+
+
+def score_mention(it, query_vec, target_id):
+    """
+    Score a slice using its global summary_embedding, but ONLY if target_id
+    is in its mentioned_user_ids -- this is the "someone else talked about
+    target_id here" signal, distinct from target_id's own participant
+    activity (score_participant). Returns (score, summary_text) or
+    (None, None) if target_id isn't mentioned here or there's no embedding.
+    """
+    mentioned = it.get("mentioned_user_ids") or []
+    if target_id not in mentioned or it.get("summary_embedding") is None:
+        return None, None
+    emb = to_float_vector(it["summary_embedding"])
+    return cosine(query_vec, emb), it.get("summary_text")
 
 
 def beam_select(items, query_vec, user_focus=False, target_id=None, beam_width=3):
     """
-    Score all items and return the top `beam_width` as a list of (score, item),
-    sorted by score desc.
+    Score all items and return the beam for this level.
 
-    When mentions are enabled and target_id is set, a slice where target_id
-    was merely mentioned (not an active participant) is usually competing
-    against slices full of target_id's own unrelated activity, or other
-    people's much more topically relevant activity -- its one relevant
-    mention is diluted into a day/week/month's worth of global summary
-    prose, so it tends to lose on pure cosine score even when it's the only
-    candidate that actually has the answer. To keep beam search from
-    pruning it before conversation-level retrieval ever gets a chance to
-    see it, up to MENTION_SLOT_COUNT of the best-scoring mention-only
-    slices are guaranteed beam slots (bumping out the current worst
-    slot(s)) if they didn't already make the cut on score alone.
+    Default path (no target_id, or mentions disabled): score every item via
+    score_item (participant-or-global as appropriate) and take the top
+    beam_width -- unchanged from before.
 
-    A single guaranteed slot isn't enough when target_id is mentioned in
-    several unrelated slices (common for frequently-discussed people) --
-    whichever mention has the highest raw cosine score gets rescued even
-    if a different, lower-scoring mention is the one actually relevant to
-    this query. Guaranteeing more than one slot gives the right one more
-    chances to survive instead of betting everything on cosine rank alone.
+    Person-focused path (MENTIONS_ENABLED and target_id set): participant
+    activity and mention activity come from genuinely different data (a
+    person's own slice_user_embeddings row vs. someone else's conversation
+    that merely names them in the slice's global mentioned_user_ids) and
+    were previously merged into one score-per-item via score_item's
+    max(participant, mention) fallback, then cut together to beam_width.
+    That conflation meant a person mentioned in several unrelated slices
+    only ever got ONE of those mentions rescued into the beam (whichever
+    had the highest raw cosine score), even when a different, lower-scoring
+    mention was the one actually relevant to the current query.
+
+    Fix: keep participant and mention candidates as two separate pools.
+    Participant candidates are scored and cut to beam_width, same as
+    always. Mention candidates are scored and ALL kept (unioned in,
+    uncapped) -- a mention is a much smaller, inherently bounded set
+    (only slices where this one person happens to be named), so there's
+    no beam-width pressure to apply to it the way there is for the much
+    larger participant/topical candidate pool.
     """
-    scored = set()
+    if not (MENTIONS_ENABLED and target_id is not None):
+        scored = []
+        for it in items:
+            s, _ = score_item(it.slice, query_vec, user_focus=user_focus, target_id=target_id)
+            if s is not None:
+                it.score = s
+                scored.append(it)
+        scored.sort(key=lambda x: x.score, reverse=True)
+        return scored[:beam_width]
+
+    participant_scored = []
+    mention_scored = []
+    seen_mention_ids = set()
     for it in items:
-        s, _ = score_item(it.slice, query_vec, user_focus=user_focus, target_id=target_id)
-        if s is not None:
-            it.score = s
-            scored.add(it)
-    scored = list(scored)
-    scored.sort(key=lambda x: x.score, reverse=True)
+        p_score, _ = score_participant(it.slice, query_vec, target_id)
+        if p_score is not None:
+            it.score = p_score
+            participant_scored.append(it)
+            continue  # a slice with real participant activity isn't also mention-only
 
-    top = scored[:beam_width]
+        m_score, _ = score_mention(it.slice, query_vec, target_id)
+        if m_score is not None:
+            it.score = m_score
+            key = it.slice.get("slice_id") or it.slice.get("conversation_id")
+            if key not in seen_mention_ids:
+                seen_mention_ids.add(key)
+                mention_scored.append(it)
 
-    if MENTIONS_ENABLED and target_id is not None and MENTION_SLOT_COUNT > 0:
-        def is_mention_only(node):
-            mentioned = node.slice.get("mentioned_user_ids") or []
-            return target_id in mentioned
+    participant_scored.sort(key=lambda x: x.score, reverse=True)
+    top_participant = participant_scored[:beam_width]
 
-        already_in = [n for n in top if is_mention_only(n)]
-        needed = MENTION_SLOT_COUNT - len(already_in)
-        if needed > 0:
-            top_ids = {n for n in top}
-            to_add = [n for n in scored if is_mention_only(n) and n not in top_ids][:needed]
-            if to_add:
-                non_mention_in_top = [n for n in top if not is_mention_only(n)]
-                # Bump the worst-scoring non-mention slots to make room.
-                keep_count = max(0, len(top) - len(to_add))
-                kept_non_mention = sorted(non_mention_in_top, key=lambda x: x.score, reverse=True)[:keep_count]
-                top = [n for n in top if is_mention_only(n) or n in kept_non_mention] + to_add
-                top.sort(key=lambda x: x.score, reverse=True)
+    mention_scored.sort(key=lambda x: x.score, reverse=True)
 
-    return top
+    combined = top_participant + mention_scored
+    combined.sort(key=lambda x: x.score, reverse=True)
+    return combined
 
 
 def fetch_child_slices(slice_type, parent_slice_id):
