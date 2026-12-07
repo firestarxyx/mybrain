@@ -353,8 +353,12 @@ def contact_to_id(contact_name: str) -> int:
         else:
             all_people[i] = " ".join(parts[:1])
         true_contact_dict[all_people[i]] = true_contact_name
-    matches = difflib.get_close_matches(contact_name, all_people, n=1)
-    
+    exact_matches = [p for p in all_people if p.lower() == contact_name.lower()]
+    if exact_matches:
+        matches = exact_matches[:1]
+    else:
+        matches = difflib.get_close_matches(contact_name, all_people, n=1)
+
     # print(matches)
     if matches:
         # Get the ground truth full name

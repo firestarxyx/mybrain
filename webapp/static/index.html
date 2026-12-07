@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>myBrain</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <nav class="tab-bar hidden" id="tab-bar">
+      <button id="tab-ingestion" class="tab-button active">Ingestion</button>
+      <button id="tab-query" class="tab-button">Query</button>
+    </nav>
+
+    <!-- One-time setup wizard: shown only when the DB has no messages yet. -->
+    <section id="screen-setup" class="screen active">
+      <div class="ingestion-centered">
+        <div class="brain-icon">🧠</div>
+        <h1>Set up myBrain</h1>
+
+        <div id="setup-form">
+          <label>
+            Your full name
+            <input id="full-name-input" type="text" placeholder="e.g. Aniketh Malyala" autocomplete="off" />
+          </label>
+          <label>
+            What people call you
+            <input id="preferred-name-input" type="text" placeholder="e.g. Aniketh" autocomplete="off" />
+          </label>
+          <label>
+            Start ingesting from
+            <input id="start-date-input" type="date" />
+          </label>
+          <button id="start-setup-button">Start ingestion</button>
+          <p class="hint">
+            This reads messages from your Messages history starting on this
+            date. It can take a long time (hours) for a large date range.
+          </p>
+        </div>
+
+        <div id="setup-progress" class="ingestion-progress hidden">
+          <div class="progress-phase" id="setup-progress-phase">Starting...</div>
+          <div class="progress-counts" id="setup-progress-counts"></div>
+          <div class="progress-elapsed" id="setup-progress-elapsed"></div>
+        </div>
+
+        <div id="setup-error" class="hidden">
+          <p class="error">Ingestion failed. See server logs for details.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Ingestion dashboard: shown once setup is done, on every later visit. -->
+    <section id="screen-ingestion" class="screen">
+      <div class="ingestion-centered">
+        <div class="brain-icon">🧠</div>
+        <h1>myBrain</h1>
+
+        <div class="stats-grid">
+          <div class="stat-tile">
+            <div class="stat-value" id="stat-messages">-</div>
+            <div class="stat-label">messages</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-value" id="stat-conversations">-</div>
+            <div class="stat-label">conversations</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-value" id="stat-days">-</div>
+            <div class="stat-label">days</div>
+          </div>
+        </div>
+        <p class="stats-range" id="stats-range"></p>
+
+        <div id="ingestion-progress" class="ingestion-progress hidden">
+          <div class="progress-phase" id="progress-phase">Starting...</div>
+          <div class="progress-counts" id="progress-counts"></div>
+          <div class="progress-elapsed" id="progress-elapsed"></div>
+        </div>
+
+        <div id="pipeline-controls">
+          <p class="pipeline-status" id="pipeline-status-text">Checking pipeline status...</p>
+          <button id="pipeline-pause-button" class="hidden">Pause</button>
+          <button id="pipeline-resume-button" class="hidden">Resume</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="screen-query" class="screen">
+      <header class="query-bar">
+        <input id="query-input" type="text" placeholder="Ask something..." autocomplete="off" />
+
+        <div class="time-hint-wrapper">
+          <input id="time-hint-input" type="text" placeholder="Time hint (e.g. 'last week') or pick dates" autocomplete="off" />
+          <button id="calendar-toggle-button" type="button" title="Pick a date range">📅</button>
+
+          <div id="calendar-popover" class="calendar-popover hidden">
+            <div class="calendar-manual-range">
+              <input id="calendar-start-input" type="date" />
+              <span>to</span>
+              <input id="calendar-end-input" type="date" />
+            </div>
+            <div class="calendar-nav">
+              <button id="calendar-prev-month" type="button">&lsaquo;</button>
+              <span id="calendar-month-label"></span>
+              <button id="calendar-next-month" type="button">&rsaquo;</button>
+            </div>
+            <div id="calendar-grid" class="calendar-grid"></div>
+            <div class="calendar-actions">
+              <button id="calendar-clear-button" type="button">Clear</button>
+              <button id="calendar-apply-button" type="button">Apply</button>
+            </div>
+          </div>
+        </div>
+
+        <button id="ask-button">Ask</button>
+      </header>
+
+      <main class="panels">
+        <section class="conversations-panel">
+          <h2>Conversations</h2>
+          <div id="conversations-list" class="conversations-list">
+            <p class="placeholder">Ask a question to see retrieved conversations here.</p>
+          </div>
+        </section>
+
+        <section class="answer-panel">
+          <h2>Answer</h2>
+          <div id="answer-content" class="answer-content">
+            <p class="placeholder">The answer will appear here.</p>
+          </div>
+          <p class="disclaimer">This answer is AI-generated and may contain inaccuracies.</p>
+        </section>
+      </main>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

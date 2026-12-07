@@ -24,6 +24,15 @@ ENV/
 # Local debug / generated files
 # ========================================
 slice_debug.txt
+debug.txt
+halloween_trace*.txt
+poop.txt
+setup.txt
+shutter.txt
+skincare.txt
+spreak.txt
+sstrip.txt
+testing/logs/
 
 # ========================================
 # One-off / local maintenance scripts

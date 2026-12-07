@@ -266,6 +266,102 @@ _WEEKDAYS = {
     "friday": 4, "saturday": 5, "sunday": 6,
 }
 
+_MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10,
+    "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+
+
+def _day_window(d) -> dict:
+    """
+    A single calendar date -> its midnight-to-midnight UTC day window.
+    Real day slices are anchored at one of 3 offsets (0h/8h/16h past a
+    corpus-specific anchor, see update_slices.closest_day) rather than
+    plain UTC midnight, so this won't always hit an exact slice match --
+    but fetch_slices' existing nearest-slice fallback (tolerance=1 day,
+    see SLICE_FALLBACK_TOLERANCE) covers that gap already.
+    """
+    from datetime import timezone as _tz
+    start = datetime(d.year, d.month, d.day, tzinfo=_tz.utc)
+    return {"start_ts": start, "end_ts": start + timedelta(days=1)}
+
+
+def _parse_single_date(text: str, now_dt: datetime):
+    """
+    Parses one absolute date from text, trying ISO (YYYY-MM-DD) first, then
+    a natural "<month> <day>[, <year>]" form (e.g. "march 2", "march 2 2026",
+    "nov 10, 2026"). Year defaults to now_dt's year if omitted. Returns a
+    datetime.date or None if nothing matched.
+    """
+    t = text.strip().lower()
+
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", t)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            return datetime(y, mo, d).date()
+        except ValueError:
+            return None
+
+    month_names = "|".join(_MONTHS.keys())
+    m = re.fullmatch(rf"({month_names})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s*(\d{{4}}))?", t)
+    if m:
+        mo = _MONTHS[m.group(1)]
+        d = int(m.group(2))
+        y = int(m.group(3)) if m.group(3) else now_dt.year
+        try:
+            return datetime(y, mo, d).date()
+        except ValueError:
+            return None
+
+    return None
+
+
+def resolve_exact_date_hint(text: str, now_dt: datetime) -> Optional[dict]:
+    """
+    Deterministic resolution for EXACT date and date-range hints, tried
+    before resolve_time_template/llm_time_resolver's relative-offset logic.
+    Returns a fully-formed {"slice_type": "day", "slices": [...]} dict
+    (the same shape resolve_slice_from_time produces) or None if the text
+    isn't an exact date/range, so the caller falls back to relative parsing.
+
+    Supported forms:
+      - ISO single date:  "2026-11-10"
+      - ISO range:         "2026-11-01 to 2026-11-08" (also "through"/"until")
+      - Natural single:    "march 2", "march 2nd", "march 2, 2026", "nov 10 2026"
+      - Natural range:     "march 2 to march 9", "nov 1 to nov 8 2026"
+
+    A range is resolved to one day-level window per calendar day in the
+    range (inclusive), matching how "last N days" already produces a list
+    of day slices -- so no downstream code needs to change. Note: "-" is
+    NOT accepted as a bare range delimiter (only "to"/"through"/"until"
+    are) since it collides with the "-" inside ISO dates themselves.
+    """
+    t = text.strip().lower()
+
+    range_m = re.fullmatch(r"(.+?)\s*(?:to|through|until)\s*(.+)", t)
+    if range_m:
+        start_date = _parse_single_date(range_m.group(1), now_dt)
+        end_date = _parse_single_date(range_m.group(2), now_dt)
+        if start_date is not None and end_date is not None:
+            if end_date < start_date:
+                start_date, end_date = end_date, start_date
+            slices = []
+            d = start_date
+            while d <= end_date:
+                slices.append(_day_window(d))
+                d += timedelta(days=1)
+            return {"slice_type": "day", "slices": slices}
+        return None
+
+    single_date = _parse_single_date(t, now_dt)
+    if single_date is not None:
+        return {"slice_type": "day", "slices": [_day_window(single_date)]}
+
+    return None
+
 
 def resolve_time_template(text: str, now_dt: datetime) -> Optional[dict]:
     """
@@ -499,7 +595,7 @@ def fetch_unparented_weeks():
     These represent currently active / incomplete months.
     """
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, mentioned_user_ids
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text, mentioned_user_ids
         FROM slices
         WHERE slice_type = 'week'
           AND summary_embedding IS NOT NULL
@@ -510,7 +606,7 @@ def fetch_unparented_weeks():
 
 def fetch_weeks_for_month(month_slice_id):
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, mentioned_user_ids
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text, mentioned_user_ids
         FROM slices
         WHERE slice_type = 'week'
           AND summary_embedding IS NOT NULL
@@ -521,7 +617,7 @@ def fetch_weeks_for_month(month_slice_id):
 
 def fetch_unparented_days():
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, mentioned_user_ids
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text, mentioned_user_ids
         FROM slices
         WHERE slice_type = 'day'
           AND summary_embedding IS NOT NULL
@@ -532,7 +628,7 @@ def fetch_unparented_days():
 
 def fetch_days_for_week(week_slice_id):
     pg_cur.execute("""
-        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, mentioned_user_ids
+        SELECT slice_id, slice_type, start_ts, end_ts, summary_embedding, summary_text, mentioned_user_ids
         FROM slices
         WHERE slice_type = 'day'
           AND summary_embedding IS NOT NULL
@@ -589,6 +685,29 @@ def fetch_conversations_for_day(day_slice, target_id):
 
 
     return list(pg_cur.fetchall())
+
+
+ZERANK_SHORTLIST_MIN = 15
+_ZERANK_MODEL = None
+
+
+def _get_zerank_model():
+    global _ZERANK_MODEL
+    if _ZERANK_MODEL is None:
+        from sentence_transformers import CrossEncoder
+        _ZERANK_MODEL = CrossEncoder("zeroentropy/zerank-1-small", device="cpu", trust_remote_code=True)
+    return _ZERANK_MODEL
+
+
+def zerank_rerank_scores(query, convo_slices):
+    """
+    Cross-encoder [query, candidate] scores for a shortlist of conversation
+    candidates, using each candidate's raw transcript text (same input
+    zerank was benchmarked against in eval_cross_encoder.py).
+    """
+    model = _get_zerank_model()
+    pairs = [[query, fetch_conversation_text(c["conversation_id"])] for c in convo_slices]
+    return model.predict(pairs)
 
 
 def fetch_conversation_text(convo_id):
@@ -693,7 +812,7 @@ def score_item(it, query_vec, user_focus=False, target_id=None):
         float score or None if no usable embedding.
     """
     # Conversations: no slice_id → always use summary_embedding
-    if user_focus is None or "slice_id" not in it:
+    if not user_focus or "slice_id" not in it:
         best_embedding = it.get("summary_embedding")
         best_embedding = to_float_vector(best_embedding)
         best_score = cosine(query_vec, best_embedding)
@@ -954,6 +1073,7 @@ def fetch_slices(
     candidates = []
     # ---- Time hint override ----
     if time_hint_slice_data and time_hint_slice_data["slice_type"] == slice_type:
+        multi_window = len(time_hint_slice_data["slices"]) > 1
         for time_slice in time_hint_slice_data["slices"]:
             starting_slice = fetch_slice_by_exact_window(
                 slice_type=slice_type,
@@ -974,8 +1094,13 @@ def fetch_slices(
             )
             if nearest:
                 candidates.append(RouteNode(nearest, -1, None))
-            else:
+            elif not multi_window:
                 raise ValueError(f"Time hint provided does not have valid slice")
+            # else: this particular window in a multi-window range simply
+            # has no data (e.g. before the corpus start) -- skip it rather
+            # than aborting the whole range.
+        if multi_window and not candidates:
+            raise ValueError(f"Time hint provided does not have valid slice")
         return candidates
 
     # ---- Parent expansion ----
@@ -1058,7 +1183,7 @@ def extract_slice_paths(top_convo_nodes):
     }
 
 
-def route_query(query: str, top_k, beam_width, time_hint=""):
+def route_query(query: str, top_k, beam_width, time_hint="", use_zerank=False):
     """
     Full pipeline:
         embed → LLM filters → hierarchical beam search → top-k conversations
@@ -1088,16 +1213,26 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
     # -----------------------
     # Step 3: Resolve time hint (if any)
     # -----------------------
+    # Precedence: exact date/range (deterministic, no LLM call) -> relative
+    # offset template/LLM resolver. Exact-date hints produce their window(s)
+    # directly, so time_info is synthesized in the same {"unit", "offsets"}
+    # shape the relative path returns, purely so downstream code (e.g.
+    # answer_query's ANSWER_LEVELS truncation) doesn't need to branch on how
+    # the hint was resolved.
     time_hint_slice_data = None
     time_info = None
     if time_hint != "":
         now = datetime.now().astimezone()
-        time_info = llm_time_resolver(time_hint, now)
-        time_hint_slice_data = resolve_slice_from_time(
-            time_info["unit"],
-            time_info["offsets"],
-            now,
-        )
+        time_hint_slice_data = resolve_exact_date_hint(time_hint, now)
+        if time_hint_slice_data is not None:
+            time_info = {"unit": time_hint_slice_data["slice_type"], "offsets": [0]}
+        else:
+            time_info = llm_time_resolver(time_hint, now)
+            time_hint_slice_data = resolve_slice_from_time(
+                time_info["unit"],
+                time_info["offsets"],
+                now,
+            )
 
     # -----------------------
     # Step 4: Hierarchical beam search
@@ -1174,7 +1309,27 @@ def route_query(query: str, top_k, beam_width, time_hint=""):
     scored_convos.sort(key=lambda x: x.score, reverse=True)
 
     top_k = max(1, int(top_k))
-    top_items = scored_convos[:top_k]
+
+    if use_zerank:
+        # Cheap gemma cosine narrows the (potentially large) candidate pool
+        # down to a generous shortlist, then zerank-1-small -- a cross-encoder
+        # that scores [query, candidate] pairs directly instead of comparing
+        # separately-embedded vectors -- does the precise final selection on
+        # that shortlist. eval_cross_encoder.py found zerank-1-small clearly
+        # outperforms cosine-only ranking on a 24-item flat benchmark (92%
+        # top-1 accuracy, 0/24 fooled by echo distractors, vs. cosine's
+        # weaker discrimination on topically-similar-but-wrong candidates).
+        # Zerank is too slow (~8s/item) to run over the full candidate pool,
+        # so cosine's job is just to produce a safe, generously-sized
+        # shortlist for zerank to then pick precisely from.
+        shortlist = scored_convos[: max(top_k * 3, ZERANK_SHORTLIST_MIN)]
+        zr_scores = zerank_rerank_scores(query, [c.slice for c in shortlist])
+        for c, zr_score in zip(shortlist, zr_scores):
+            c.score = float(zr_score)
+        shortlist.sort(key=lambda x: x.score, reverse=True)
+        top_items = shortlist[:top_k]
+    else:
+        top_items = scored_convos[:top_k]
 
     results = []
     for convo_node in top_items:
@@ -1301,8 +1456,20 @@ def query_with_conversations(query, routing):
         # and zerank scores, and even after a real rerank reordered the
         # candidates correctly) -- hiding it measurably improved accuracy
         # on mention-only queries without needing a score at all.
+        #
+        # Appending the summary (not just the raw transcript) measurably
+        # improved accuracy in testing/run_content_mode_benchmark_a.py --
+        # the summarizer has already resolved pronouns/cross-references
+        # the raw transcript alone doesn't carry, which both fixed
+        # misreadings (e.g. "im in da dhall" read as doubt rather than
+        # someone being en route) and preserved hedges the raw dialogue
+        # alone caused the model to overstate.
         context_blocks.append(
-            f"Conversation {i}{tag}:\n{convo['conversation_text']}"
+            f"Conversation {i}{tag}:\n{convo['conversation_text']}\n\n"
+            f"Summary of Conversation {i} (may include extra context, e.g. "
+            f"who a pronoun refers to, that isn't explicit in the raw "
+            f"messages above):\n"
+            f"{convo.get('summary_text') or '(no summary available)'}"
         )
 
     context_text = "\n\n".join(context_blocks)
@@ -1411,7 +1578,7 @@ def query_with_slice_level(query, routing, level):
     return answer_with_context(query, system_prompt)
     
 
-def answer_query(query: str, time_hint: str, top_k: int = 5, beam_width: int = 3):
+def answer_query(query: str, time_hint: str, top_k: int = 5, beam_width: int = 3, use_zerank: bool = False):
     """
     Runs the semantic router, retrieves top_k conversations,
     and then asks an LLM to answer the query based on those conversations.
@@ -1421,7 +1588,8 @@ def answer_query(query: str, time_hint: str, top_k: int = 5, beam_width: int = 3
         query=query,
         top_k=top_k,
         beam_width=beam_width,
-        time_hint=time_hint
+        time_hint=time_hint,
+        use_zerank=use_zerank,
     )
     
     answer = query_with_conversations(query, routing)

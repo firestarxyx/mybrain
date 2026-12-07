@@ -61,6 +61,24 @@ def get_first_ts() -> Optional[datetime]:
     return row["ts"] if row and row["ts"] else None
 
 
+def get_slice_cutoff_ts() -> Optional[datetime]:
+    """
+    Floor for slice creation/finalization: slices anchored before this
+    timestamp are skipped entirely, so the pipeline never walks back through
+    old history that was deliberately left unsummarized. Falls back to
+    get_first_ts() (true earliest message) if no cutoff has been set, which
+    preserves old behavior for anyone who hasn't configured one.
+    """
+    pg_cur.execute("""
+        SELECT value FROM system_metadata
+        WHERE key = 'slice_cutoff_ts'
+    """)
+    row = pg_cur.fetchone()
+    if row and row["value"]:
+        return datetime.fromisoformat(row["value"])
+    return get_first_ts()
+
+
 def latest_candidate_leq(
     base: datetime,
     offsets: List[timedelta],
@@ -256,13 +274,13 @@ def ensure_slices_up_to_last_convo():
         offsets = cfg["offsets"]
 
         for offset in offsets:
-            # Compute earliest possible aligned slice start
-            pg_cur.execute("SELECT MIN(timestamp) AS ts FROM messages;")
-            row = pg_cur.fetchone()
-            if not row or not row["ts"]:
+            # Compute earliest possible aligned slice start -- floored at
+            # the configured cutoff so slices never get created/walked for
+            # history before it, instead of always starting from the true
+            # earliest message in the DB.
+            first_ts = get_slice_cutoff_ts()
+            if not first_ts:
                 return  # no slices can be created if no messages yet
-
-            first_ts = row["ts"]
 
             # 2. Build anchors for each slice type
             if slice_type == "day":
@@ -320,14 +338,21 @@ def increment_slice_start(slice_type: str, start: datetime) -> datetime:
 # ============================================================
 
 def get_unfinished_slices() -> List[dict]:
-    """Return slices whose end_ts < now and summary_text IS NULL."""
+    """
+    Return slices whose end_ts < now and summary_text IS NULL, floored at
+    the configured cutoff so old backlog from before it (e.g. historical
+    slices nobody asked to finalize) is left alone rather than finalized on
+    every pipeline tick.
+    """
+    cutoff = get_slice_cutoff_ts()
     pg_cur.execute("""
         SELECT *
         FROM slices
         WHERE end_ts <= NOW()
           AND summary_text IS NULL
+          AND (%s IS NULL OR start_ts >= %s)
         ORDER BY start_ts ASC;
-    """)
+    """, (cutoff, cutoff))
     return list(pg_cur.fetchall())
 
 
@@ -737,26 +762,7 @@ def finalize_slice(slice_row: dict):
 
     PG_CONN.commit()
 
-    # ----------------------------------------------------
-    # DEBUGGING DUMP FILE
-    # ----------------------------------------------------
-    dump_path = f"slice_debug.txt"
-    with open(dump_path, "a", encoding="utf-8") as f:
-        f.write("=========== SLICE SUMMARY DEBUG ===========\n")
-        f.write(f"Slice ID: {slice_id}\n")
-        f.write(f"Type: {slice_type}\n")
-        f.write(f"Start: {start_ts.strftime('%m/%d %H:%M')}\n")
-        f.write(f"End:   {end_ts.strftime('%m/%d %H:%M')}\n")
-        f.write("\n----- GLOBAL SUMMARY -----\n")
-        f.write((global_summary or "(none)") + "\n")
-
-        f.write("\n----- PER-USER SUMMARIES -----\n")
-        for uid, text in user_summaries.items():
-            name = lookup_contact_name(int(uid)) or f"User {uid}"
-            f.write(f"\n[{name}]\n{text}\n")
-        f.write("\n\n\n")
-
-    print(f"Slice {slice_id} finalized. Debug written to {dump_path}\n\n")
+    print(f"Slice {slice_id} finalized.\n\n")
 
 
 # ============================================================

@@ -1,0 +1,577 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #f2f2f7;
+  color: #1c1c1e;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+.tab-bar {
+  display: flex;
+  gap: 4px;
+  padding: 8px 16px 0;
+  background: #ffffff;
+  flex-shrink: 0;
+}
+
+.tab-button {
+  padding: 10px 18px;
+  border: none;
+  background: none;
+  font-size: 14px;
+  font-weight: 600;
+  color: #8e8e93;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+
+.tab-button.active {
+  color: #007aff;
+  border-bottom-color: #007aff;
+}
+
+.screen {
+  display: none;
+  flex-direction: column;
+  flex: 1;
+  overflow: hidden;
+}
+
+.screen.active {
+  display: flex;
+}
+
+.ingestion-centered {
+  margin: auto;
+  max-width: 420px;
+  width: 100%;
+  padding: 40px 24px;
+  text-align: center;
+}
+
+.brain-icon {
+  font-size: 56px;
+  margin-bottom: 8px;
+}
+
+#setup-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 24px;
+  text-align: left;
+}
+
+#setup-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: #6e6e73;
+  font-weight: 600;
+}
+
+#setup-form input {
+  padding: 10px 12px;
+  border: 1px solid #d0d0d5;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 400;
+  color: #1c1c1e;
+}
+
+#start-setup-button {
+  padding: 10px 20px;
+  border: none;
+  border-radius: 8px;
+  background: #007aff;
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+  margin-top: 6px;
+}
+
+#start-setup-button:disabled {
+  background: #a0c8f5;
+  cursor: default;
+}
+
+#pipeline-controls {
+  margin-top: 28px;
+  text-align: center;
+}
+
+.pipeline-status {
+  font-size: 13px;
+  color: #6e6e73;
+  margin-bottom: 10px;
+}
+
+.pipeline-status.live::before {
+  content: "●";
+  color: #2bb24c;
+  margin-right: 6px;
+}
+
+.pipeline-status.paused::before {
+  content: "●";
+  color: #a0a0a5;
+  margin-right: 6px;
+}
+
+#pipeline-pause-button,
+#pipeline-resume-button {
+  padding: 10px 24px;
+  border: none;
+  border-radius: 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#pipeline-pause-button {
+  background: #f0f0f2;
+  color: #1c1c1e;
+}
+
+#pipeline-resume-button {
+  background: #007aff;
+  color: white;
+}
+
+.stats-grid {
+  display: flex;
+  gap: 12px;
+  margin-top: 28px;
+}
+
+.stat-tile {
+  flex: 1;
+  background: #ffffff;
+  border-radius: 12px;
+  padding: 16px 8px;
+  border: 1px solid #e0e0e5;
+}
+
+.stat-value {
+  font-size: 26px;
+  font-weight: 700;
+  color: #1c1c1e;
+}
+
+.stat-label {
+  font-size: 12px;
+  color: #8e8e93;
+  margin-top: 2px;
+}
+
+.stats-range {
+  font-size: 12px;
+  color: #a0a0a5;
+  margin-top: 10px;
+}
+
+.hint {
+  font-size: 12px;
+  color: #a0a0a5;
+  text-align: left;
+  line-height: 1.4;
+}
+
+.ingestion-progress {
+  margin-top: 28px;
+  text-align: left;
+}
+
+.progress-phase {
+  font-size: 16px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.progress-counts {
+  font-size: 13px;
+  color: #6e6e73;
+  line-height: 1.6;
+}
+
+.progress-elapsed {
+  font-size: 12px;
+  color: #a0a0a5;
+  margin-top: 6px;
+}
+
+.hidden {
+  display: none;
+}
+
+.success {
+  color: #1a8a3c;
+  font-weight: 600;
+}
+
+#go-to-query-button {
+  padding: 10px 20px;
+  border: none;
+  border-radius: 8px;
+  background: #007aff;
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+  margin-top: 10px;
+}
+
+.query-bar {
+  display: flex;
+  gap: 8px;
+  padding: 12px 16px;
+  background: #ffffff;
+  border-bottom: 1px solid #e0e0e5;
+  flex-shrink: 0;
+}
+
+.query-bar input[type="text"] {
+  padding: 8px 12px;
+  border: 1px solid #d0d0d5;
+  border-radius: 8px;
+  font-size: 14px;
+}
+
+#query-input {
+  flex: 2;
+}
+
+.time-hint-wrapper {
+  position: relative;
+  flex: 1;
+  display: flex;
+  gap: 4px;
+}
+
+#time-hint-input {
+  flex: 1;
+}
+
+#calendar-toggle-button {
+  padding: 6px 10px;
+  border: 1px solid #d0d0d5;
+  border-radius: 8px;
+  background: white;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.calendar-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  background: white;
+  border: 1px solid #d0d0d5;
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  padding: 14px;
+  width: 300px;
+}
+
+.calendar-manual-range {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  font-size: 12px;
+  color: #6e6e73;
+}
+
+.calendar-manual-range input[type="date"] {
+  flex: 1;
+  padding: 6px 8px;
+  border: 1px solid #d0d0d5;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.calendar-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.calendar-nav button {
+  border: none;
+  background: none;
+  font-size: 18px;
+  cursor: pointer;
+  color: #007aff;
+  padding: 0 8px;
+}
+
+.calendar-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+  user-select: none;
+}
+
+.calendar-day-label {
+  font-size: 10px;
+  color: #a0a0a5;
+  text-align: center;
+  padding: 2px 0;
+}
+
+.calendar-day {
+  text-align: center;
+  padding: 6px 0;
+  font-size: 13px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.calendar-day:hover {
+  background: #f0f0f2;
+}
+
+.calendar-day.empty {
+  cursor: default;
+}
+
+.calendar-day.in-range {
+  background: #cce4ff;
+  border-radius: 0;
+}
+
+.calendar-day.range-start {
+  background: #007aff;
+  color: white;
+  border-radius: 6px 0 0 6px;
+}
+
+.calendar-day.range-end {
+  background: #007aff;
+  color: white;
+  border-radius: 0 6px 6px 0;
+}
+
+.calendar-day.range-start.range-end {
+  border-radius: 6px;
+}
+
+.calendar-actions {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 10px;
+}
+
+.calendar-actions button {
+  padding: 6px 14px;
+  border-radius: 8px;
+  border: none;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+#calendar-clear-button {
+  background: #f0f0f2;
+  color: #6e6e73;
+}
+
+#calendar-apply-button {
+  background: #007aff;
+  color: white;
+  font-weight: 600;
+}
+
+#ask-button {
+  padding: 8px 20px;
+  border: none;
+  border-radius: 8px;
+  background: #007aff;
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#ask-button:disabled {
+  background: #a0c8f5;
+  cursor: default;
+}
+
+.panels {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+}
+
+.conversations-panel,
+.answer-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 16px;
+}
+
+.conversations-panel {
+  flex: 1.3;
+  border-right: 1px solid #e0e0e5;
+}
+
+.answer-panel {
+  flex: 1;
+}
+
+h2 {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #8e8e93;
+  margin: 0 0 10px 0;
+}
+
+.conversations-list {
+  overflow-y: auto;
+  flex: 1;
+}
+
+.placeholder {
+  color: #8e8e93;
+  font-size: 14px;
+}
+
+.conversation-card {
+  background: #ffffff;
+  border-radius: 12px;
+  margin-bottom: 16px;
+  overflow: hidden;
+  border: 2px solid transparent;
+}
+
+.conversation-card.source {
+  border-color: #ffd60a;
+}
+
+.conversation-card-header {
+  padding: 8px 14px;
+  font-size: 12px;
+  color: #8e8e93;
+  background: #f7f7f9;
+  border-bottom: 1px solid #ededf0;
+  display: flex;
+  justify-content: space-between;
+}
+
+.conversation-card-header .source-badge {
+  color: #b58900;
+  font-weight: 600;
+}
+
+.conversation-messages {
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bubble-row {
+  display: flex;
+  flex-direction: column;
+  max-width: 75%;
+}
+
+.bubble-row.self {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.bubble-row.other {
+  align-self: flex-start;
+  align-items: flex-start;
+}
+
+.bubble-sender {
+  font-size: 10px;
+  color: #8e8e93;
+  margin-bottom: 1px;
+  padding: 0 4px;
+}
+
+.bubble {
+  padding: 6px 12px;
+  border-radius: 16px;
+  font-size: 14px;
+  line-height: 1.3;
+  word-wrap: break-word;
+}
+
+.bubble-row.self .bubble {
+  background: #007aff;
+  color: white;
+}
+
+.bubble-row.other .bubble {
+  background: #e5e5ea;
+  color: #1c1c1e;
+}
+
+/* Buffer messages (surrounding context, not part of the retrieved
+   conversation itself) are visually de-emphasized so the retrieved
+   messages stand out as the reason this card is shown. */
+.bubble-row.buffer {
+  opacity: 0.45;
+}
+
+.bubble-row.buffer .bubble {
+  background: #f0f0f2;
+  color: #6e6e73;
+}
+
+.bubble-row.self.buffer .bubble {
+  background: #cfe3fb;
+  color: #3a5a7a;
+}
+
+/* Highlight ONLY the actual retrieved conversation's own messages (not
+   the surrounding buffer context) -- a padded yellow highlighter-style
+   background behind just those rows. */
+.bubble-row.in-conversation {
+  background: #fff3b0;
+  border-radius: 10px;
+  padding: 3px 6px;
+  margin: 0 -6px;
+}
+
+.answer-content {
+  flex: 1;
+  overflow-y: auto;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.loading {
+  color: #8e8e93;
+  font-style: italic;
+}
+
+.disclaimer {
+  font-size: 11px;
+  color: #a0a0a5;
+  margin-top: 10px;
+  flex-shrink: 0;
+}
+
+.error {
+  color: #d70015;
+}

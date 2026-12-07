@@ -78,6 +78,71 @@ def parse_found_answer_json(raw: str):
 
     return found_answer, answer
 
+CONFIDENCE_JSON_INSTRUCTION = (
+    "\n\nRespond with STRICT JSON ONLY, no other text before or after, in this "
+    "exact format: {\"confidence\": \"yes\" or \"maybe\" or \"no\", \"answer\": \"...\"}. "
+    "Use \"yes\" only if the conversation directly and explicitly states the "
+    "information needed to answer the question. Use \"maybe\" if the "
+    "conversation only implies, hints at, or is merely topically related to "
+    "the answer without actually stating it outright (e.g. a nickname or "
+    "joke that suggests a fact without confirming its specifics). Use \"no\" "
+    "if the conversation contains nothing relevant. "
+    "The \"answer\" field should be a SELF-CONTAINED statement that names "
+    "ALL the critical entities involved (who, what, where, when -- whatever "
+    "is relevant) rather than a bare phrase that only makes sense as a "
+    "reply to the question -- it will be read later without the original "
+    "question for context. For example, write \"Mike was offered a backend "
+    "engineering role at Flux\", not just \"a backend engineering role at "
+    "Flux\". If confidence is \"no\", \"answer\" should briefly note that "
+    "no information was found."
+)
+
+
+def parse_confidence_json(raw: str):
+    """
+    Parses `{"confidence": "yes"/"maybe"/"no", "answer": "..."}` from raw
+    LLM output, same prefix-recovery tolerance as parse_found_answer_json.
+    Returns (confidence: str, answer: str) -- on any parse failure, falls
+    back to ("no", raw).
+    """
+    data = None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        start = raw.find("{")
+        end = raw.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            try:
+                data = json.loads(raw[start:end + 1])
+            except Exception:
+                data = None
+
+    if not isinstance(data, dict):
+        return "no", raw
+
+    confidence = data.get("confidence")
+    if confidence not in ("yes", "maybe", "no"):
+        confidence = "no"
+    answer = data.get("answer")
+    if not isinstance(answer, str):
+        answer = raw
+
+    return confidence, answer
+
+
+def answer_with_context_confidence(query, context_text):
+    """
+    Same as answer_with_context_json, but asks for a three-way
+    {"confidence": "yes"/"maybe"/"no", "answer": str} instead of a binary
+    found_answer, so a caller can distinguish a candidate that directly
+    states the answer from one that merely hints at it -- see
+    CONFIDENCE_JSON_INSTRUCTION. Returns (confidence, answer_text, raw).
+    """
+    raw = _call_json(query, context_text, CONFIDENCE_JSON_INSTRUCTION)
+    confidence, answer_text = parse_confidence_json(raw)
+    return confidence, answer_text, raw
+
+
 FULL_NAME = USER_PROFILE["full_name"]
 PREFERRED_NAME = USER_PROFILE.get("preferred_name", FULL_NAME)
 
