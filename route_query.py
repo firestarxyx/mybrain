@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from datetime import datetime
@@ -1237,6 +1238,7 @@ def route_query(query: str, top_k, beam_width, time_hint="", use_zerank=False):
     # -----------------------
     # Step 4: Hierarchical beam search
     # -----------------------
+    beam_search_start = time.time()
     LEVELS = ["month", "week", "day"]
 
     start_level = (
@@ -1353,6 +1355,8 @@ def route_query(query: str, top_k, beam_width, time_hint="", use_zerank=False):
                 "is_mention_only": is_mention_only,
             }
         )
+    beam_search_elapsed = time.time() - beam_search_start
+
     # -----------------------
     # Final result
     # -----------------------
@@ -1364,6 +1368,7 @@ def route_query(query: str, top_k, beam_width, time_hint="", use_zerank=False):
         "top_k": top_k,
         "top_k_conversations": results,
          "slice_paths": extract_slice_paths(top_items),
+        "beam_search_elapsed_s": beam_search_elapsed,
 
     }
 
@@ -1423,6 +1428,42 @@ def scope_judge(query, answer, level):
     # print(bool(inadequacy["inadequacy"]))
     # print(bool(needs_broader_context["needs_broader_context"]))
     return result
+
+def is_inadequate(query, answer):
+    """
+    Standalone adequacy check -- NOT scope_judge(). scope_judge() is built
+    around "would widening to {level} help", which assumes a day/week/month
+    ladder to widen into; with that ladder removed (see answer_query()'s
+    docstring) there's nothing to widen to, so reusing scope_judge() here
+    would mean calling its second (NEEDS_BROADER_CONTEXT) LLM call to ask
+    about a scope we have no intention of ever retrieving.
+
+    Reuses just the first half of scope_judge()'s logic -- the
+    INADEQUACY_JUDGE_SYSTEM_PROMPT call -- fixed at
+    current_context_scope="conversation" (the actual scope of what
+    query_with_conversations() retrieves), since the answer here never
+    had access to anything broader to begin with.
+    """
+    resp_inadequacy = llm_generate(
+        input=[
+            {
+                "role": "system",
+                "content": INADEQUACY_JUDGE_SYSTEM_PROMPT,
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Question:\n{query}\n\n"
+                    f"Current Context Scope:\nconversation\n\n"
+                    f"Answer:\n{answer}"
+                ),
+            },
+        ],
+        max_output_tokens=40,
+    )
+    inadequacy = json.loads(resp_inadequacy.output_text)
+    return bool(inadequacy["inadequacy"])
+
 
 def answer_with_context(query, context_text):
     completion = llm_generate(
@@ -1582,6 +1623,21 @@ def answer_query(query: str, time_hint: str, top_k: int = 5, beam_width: int = 3
     """
     Runs the semantic router, retrieves top_k conversations,
     and then asks an LLM to answer the query based on those conversations.
+
+    No context-expansion ladder (day -> week -> month retry via
+    scope_judge()/query_with_slice_level()) -- testing/run_no_expansion_ablation.py
+    found it changed only 1/148 answers on the synthetic eval (108/148 with
+    the ladder vs 107/148 without), with ZERO difference on person-focused
+    queries (78/102 both ways) -- not worth the added latency/complexity,
+    and removing it lets week/month (and per-user) slice summary_text be
+    deleted after one-time aggregation instead of kept indefinitely (see
+    update_slices.py's finalize_slice()).
+
+    Still does ONE retry if the first answer is judged inadequate (via
+    is_inadequate(), not scope_judge() -- see its docstring): re-routes
+    with beam_width doubled, same time scope, wider candidate pool. This
+    widens the SEARCH, not the TIME SCOPE, so it doesn't touch slice
+    summaries at all and is unaffected by their deletion.
     """
 
     routing = route_query(
@@ -1591,22 +1647,18 @@ def answer_query(query: str, time_hint: str, top_k: int = 5, beam_width: int = 3
         time_hint=time_hint,
         use_zerank=use_zerank,
     )
-    
     answer = query_with_conversations(query, routing)
-    LEVELS = ["day", "week", "month"]
 
-    if routing["time_info"] and routing["time_info"]["unit"] != "none":
-        LEVELS = LEVELS[:LEVELS.index(routing["time_info"]["unit"]) + 1]
+    if is_inadequate(query, answer):
+        routing = route_query(
+            query=query,
+            top_k=top_k,
+            beam_width=beam_width * 2,
+            time_hint=time_hint,
+            use_zerank=use_zerank,
+        )
+        answer = query_with_conversations(query, routing)
 
-    for level in LEVELS:
-        answer_analysis = scope_judge(query, answer, level)
-        # print(answer_analysis["result"], answer_analysis["needs_broader_context"], answer_analysis["inadequacy"])
-        if not answer_analysis:
-            # print("Sufficient answer")
-            break
-        
-        # print("expanding up to ", level)
-        answer = query_with_slice_level(query, routing, level)
     return answer
         
 

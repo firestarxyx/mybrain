@@ -296,6 +296,13 @@ def query_retrieve(req: QueryRequest):
 
     conversations = []
     for c in routing["top_k_conversations"]:
+        # Display-only filter: a low cosine score means it's unlikely to be
+        # relevant and is just noise in the conversations panel. Doesn't
+        # touch routing["top_k_conversations"] itself -- that's cached
+        # as-is below and still used in full for answer generation, so this
+        # filter can't silently change what the answer LLM sees.
+        if c.get("score", 1.0) < 0.2:
+            continue
         conversations.append({
             "conversation_id": c["conversation_id"],
             "is_mention_only": c.get("is_mention_only", False),
@@ -307,6 +314,7 @@ def query_retrieve(req: QueryRequest):
         _pending_queries[request_id] = {
             "query": req.query,
             "routing": routing,
+            "time_hint": req.time_hint,
         }
 
     return {
@@ -327,16 +335,27 @@ def query_answer(req: AnswerRequest):
 
     query = pending["query"]
     routing = pending["routing"]
+    time_hint = pending.get("time_hint", "")
 
+    # No context-expansion ladder -- see route_query.answer_query()'s
+    # docstring for why (testing/run_no_expansion_ablation.py: 1/148
+    # accuracy difference, 0 on person-focused queries). Still retries
+    # once with doubled beam_width if the first answer is inadequate --
+    # same as route_query.answer_query(), duplicated here since this
+    # endpoint builds its own routing/answer flow instead of calling
+    # answer_query() directly.
     answer = rq.query_with_conversations(query, routing)
-    LEVELS = ["day", "week", "month"]
-    if routing["time_info"] and routing["time_info"]["unit"] != "none":
-        LEVELS = LEVELS[: LEVELS.index(routing["time_info"]["unit"]) + 1]
-    for level in LEVELS:
-        needs_broader = rq.scope_judge(query, answer, level)
-        if not needs_broader:
-            break
-        answer = rq.query_with_slice_level(query, routing, level)
+
+    if rq.is_inadequate(query, answer):
+        beam_width = routing.get("beam_width", 3)
+        routing = rq.route_query(
+            query=query,
+            top_k=routing.get("top_k", 5),
+            beam_width=beam_width * 2,
+            time_hint=time_hint,
+            use_zerank=False,
+        )
+        answer = rq.query_with_conversations(query, routing)
 
     return {"answer": answer}
 

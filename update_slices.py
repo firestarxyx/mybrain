@@ -676,6 +676,67 @@ def update_slice_hierarchy_from_geometry(slice_row: dict):
         """, ([slice_id], cid))
 
 
+def delete_consumed_summary_text(child_ids: List[int]):
+    """
+    Clears summary_text (global AND per-user) for slices that have just
+    been consumed by a parent's finalize_slice() -- summary_embedding is
+    left untouched since routing's beam search scores purely on embeddings
+    (route_query.score_item() never reads summary_text for scoring, only
+    carries it along for display).
+
+    Safe because, with the context-expansion ladder removed (see
+    route_query.answer_query()'s docstring), a canonical slice's
+    summary_text has exactly ONE reader: the one-time aggregation step
+    that just ran to build its parent (get_lower_summaries() /
+    get_user_summaries(), both filtered to canonical=TRUE lower slices).
+    Once that parent is finalized, the child's text has no remaining
+    reader at all -- only its embedding is ever touched again.
+
+    Conversation-level summary_text is NEVER touched here -- it's the one
+    layer still read directly by the final answer step
+    (route_query.query_with_conversations()), so it's not "consumed" the
+    same way a slice's text is.
+    """
+    if not child_ids:
+        return
+
+    pg_cur.execute("""
+        UPDATE slices
+        SET summary_text = NULL
+        WHERE slice_id = ANY(%s);
+    """, (child_ids,))
+
+    pg_cur.execute("""
+        UPDATE slice_user_embeddings
+        SET summary_text = NULL
+        WHERE slice_id = ANY(%s);
+    """, (child_ids,))
+
+
+def delete_non_canonical_summary_text():
+    """
+    Non-canonical (offset) slices are built purely for query-time temporal
+    alignment and are never read by aggregation (get_lower_summaries() /
+    get_user_summaries() both filter to canonical=TRUE) -- with the
+    context-expansion ladder removed, their summary_text has no reader at
+    all, ever. Safe to clear unconditionally, independent of parent
+    finalization timing.
+    """
+    pg_cur.execute("""
+        UPDATE slices
+        SET summary_text = NULL
+        WHERE canonical = FALSE
+          AND summary_text IS NOT NULL;
+    """)
+
+    pg_cur.execute("""
+        UPDATE slice_user_embeddings
+        SET summary_text = NULL
+        WHERE slice_id IN (SELECT slice_id FROM slices WHERE canonical = FALSE)
+          AND summary_text IS NOT NULL;
+    """)
+
+
 def finalize_slice(slice_row: dict):
     slice_id = slice_row["slice_id"]
     slice_type = slice_row["slice_type"]
@@ -760,6 +821,12 @@ def finalize_slice(slice_row: dict):
 
     update_slice_hierarchy_from_geometry(slice_row)
 
+    # This slice's own summary (global_summary / mentioned_ids) just got
+    # built FROM its children's summary_text -- that text has now been
+    # consumed and has no remaining reader, so it's safe to clear.
+    child_ids = get_all_lower_slice_ids(slice_row)
+    delete_consumed_summary_text(child_ids)
+
     PG_CONN.commit()
 
     print(f"Slice {slice_id} finalized.\n\n")
@@ -772,11 +839,15 @@ def finalize_slice(slice_row: dict):
 def update_slices_once():
     ensure_slices_up_to_last_convo()
     check_slice_ends()
+    delete_non_canonical_summary_text()
+    PG_CONN.commit()
 
 def update_slices_loop():
     while True:
         ensure_slices_up_to_last_convo()
         check_slice_ends()
+        delete_non_canonical_summary_text()
+        PG_CONN.commit()
         time.sleep(300)  # run every 5 minutes
 
 
