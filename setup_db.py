@@ -79,6 +79,7 @@ def setup_database():
                 parent_slice_id BIGINT,
                 summary_text TEXT,
                 summary_embedding vector(768),
+                finalized BOOLEAN NOT NULL DEFAULT FALSE,
                 mentioned_user_ids BIGINT[] NOT NULL DEFAULT ARRAY[]::BIGINT[],
                 UNIQUE(slice_type, start_ts, end_ts),
                 CONSTRAINT fk_parent_slice

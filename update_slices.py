@@ -339,17 +339,25 @@ def increment_slice_start(slice_type: str, start: datetime) -> datetime:
 
 def get_unfinished_slices() -> List[dict]:
     """
-    Return slices whose end_ts < now and summary_text IS NULL, floored at
+    Return slices whose end_ts < now and NOT YET finalized, floored at
     the configured cutoff so old backlog from before it (e.g. historical
     slices nobody asked to finalize) is left alone rather than finalized on
     every pipeline tick.
+
+    Keyed on the `finalized` flag, NOT "summary_text IS NULL" -- a slice's
+    summary_text is deliberately cleared (while finalized stays TRUE) once
+    it's been consumed by its parent and the context-expansion ladder no
+    longer needs it (see delete_consumed_summary_text()). Using
+    summary_text as the "done" signal would make an already-finalized,
+    text-cleared slice look unfinished again and get wastefully/incorrectly
+    re-finalized on every subsequent check_slice_ends() pass.
     """
     cutoff = get_slice_cutoff_ts()
     pg_cur.execute("""
         SELECT *
         FROM slices
         WHERE end_ts <= NOW()
-          AND summary_text IS NULL
+          AND finalized = FALSE
           AND (%s IS NULL OR start_ts >= %s)
         ORDER BY start_ts ASC;
     """, (cutoff, cutoff))
@@ -815,7 +823,8 @@ def finalize_slice(slice_row: dict):
         UPDATE slices
         SET summary_text = %s,
             summary_embedding = %s,
-            mentioned_user_ids = %s
+            mentioned_user_ids = %s,
+            finalized = TRUE
         WHERE slice_id = %s;
     """, (global_summary, global_embedding, mentioned_ids, slice_id))
 
